@@ -4,7 +4,7 @@
 //! 安装类流程共用 `install_lock` 独占临界区；配置存储只在短读/短写处加锁，
 //! 获取、校验与落位全程不持锁。
 
-use std::{fs, path::Path, sync::Arc};
+use std::{collections::HashSet, fs, path::Path, sync::Arc};
 
 use crate::{
     config::PluginEntry,
@@ -192,6 +192,45 @@ impl PluginService {
             PlacedPlugin::new(&self.paths.plugin_dir(&manifest.id), raw_manifest, &wasm),
             manifest,
         ))
+    }
+
+    /// 启动时过一遍内置插件（ADR 0024）：条目缺失走添加、落位副本过期走
+    /// 「重新加载」、与内嵌字节一致则不动。
+    ///
+    /// 重建复用「重新加载」的逐文件覆盖路径（不碰插件配置，见 ADR 0018），
+    /// 不另写一套替换逻辑——两条路径的行为因此不会分叉。
+    ///
+    /// 重建失败只记日志、不阻塞启动：本次会话继续用旧的内存副本，磁盘可能
+    /// 停在混合态，下次启动重新比对时自愈。
+    ///
+    /// `stale` 是过期的内置条目来源（来源是条目唯一身份，ADR 0006）：判定在
+    /// 启动的装载循环里顺手完成，落位字节本就要读进内存，零新增 IO。
+    pub(crate) fn refresh_builtins(
+        &self,
+        store: &impl PluginEntries,
+        entries: &[PluginEntry],
+        stale: &HashSet<&str>,
+    ) {
+        for builtin in builtin::BUILTINS {
+            let source = builtin.source();
+            match entries.iter().find(|entry| entry.source == source) {
+                // 条目缺失：随后的安装管线会为其落位并补写条目。
+                None => {
+                    if let Err(err) = self.add_plugin(store, &source) {
+                        log::warn!("failed to install builtin plugin {source}: {err}");
+                    }
+                }
+                // 条目在、与内嵌字节一致：不动（不产生无谓的磁盘写入）。
+                Some(_) if !stale.contains(source.as_str()) => {}
+                // 条目在、落位副本已过期：按内嵌字节重建。
+                Some(_) => {
+                    log::debug!("refreshing stale builtin plugin: {source}");
+                    if let Err(err) = self.reload_plugin(store, &source) {
+                        log::warn!("failed to refresh builtin plugin {source}: {err}");
+                    }
+                }
+            }
+        }
     }
 
     /// 启用插件条目：与禁用同一条流程（见 [`Self::set_enabled`]），只是方向不同。

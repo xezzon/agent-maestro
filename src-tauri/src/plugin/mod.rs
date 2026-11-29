@@ -37,7 +37,7 @@ mod tests;
 pub(crate) mod testutil;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt::Display,
     fs,
     io::ErrorKind,
@@ -53,14 +53,14 @@ use crate::{
     errors::PluginError,
     fs_util::{Durability, write_atomic},
     paths::Paths,
-    plugin::builtin::BUILTINS,
+    plugin::builtin::BuiltinPlugin,
     variables::Variables,
 };
 pub(crate) use execution::SkippedProvider;
 use fetch::{Fetcher, HttpFetcher};
 use manifest::{Manifest, parse_placed};
 use ports::PluginEntries;
-use source::is_builtin_source;
+use source::{PluginSource, is_builtin_source};
 
 /// 落位目录中的 manifest 文件名。
 const PLACED_MANIFEST: &str = "manifest.json";
@@ -119,6 +119,14 @@ impl PlacedPlugin {
     /// 落位目录的绝对路径（暴露给错误信息，便于用户手动清理）。
     fn path(&self) -> &Path {
         &self.plugin_dir
+    }
+
+    /// 落位副本是否与内嵌产物逐字节一致（ADR 0024）。
+    ///
+    /// 内置来源落位时写下的就是内嵌 manifest 原文与内嵌 wasm 字节，故健康的
+    /// 落位副本必然与之逐字节相等；任一不等即视为过期。
+    fn matches_embedded(&self, builtin: &BuiltinPlugin) -> bool {
+        self.raw_manifest == builtin.manifest_json && self.wasm.as_ref() == builtin.wasm
     }
 
     fn save(&self) -> Result<(), PluginError> {
@@ -356,6 +364,11 @@ impl PluginService {
     /// 应用启动：从配置条目装载插件注册表（装载失败进错误态，离线可用），
     /// 并补装配置中缺失的内置插件——与其余来源同一安装管线（落位 + 写条目）。
     ///
+    /// 内置插件的落位副本还会在装载循环里与内嵌字节逐字节比对（ADR 0024）：
+    /// 过期（不等、缺失或读不出来）即按内嵌字节重建，升级后的首次启动直接
+    /// 生效，不必手动「重新加载」。重建失败只记日志、不阻塞启动——本次会话
+    /// 继续用旧的内存副本，下次启动重新比对时自愈。
+    ///
     /// 宿主路径由构造时注入（见 [`PluginService::new`]）。配置存储不可用则
     /// 降级——记日志、留空注册表并返回 `Ok`，由各命令各自报错。
     ///
@@ -371,12 +384,32 @@ impl PluginService {
                 return Ok(());
             }
         };
-        // 将插件装载进内存
+        // 将插件装载进内存；同时判定内置落位副本是否过期（ADR 0024）：判定在
+        // 装载循环里顺手完成——落位字节本就要读进内存，零新增 IO。
         let mut plugins = HashMap::with_capacity(plugin_entries.len());
+        // 过期内置插件的来源（来源是条目唯一身份，ADR 0006）。
+        let mut stale_builtins: HashSet<&str> = HashSet::new();
         for entry in &plugin_entries {
             let plugin_id = entry.id.clone();
             let plugin_dir = self.paths.plugin_dir(&plugin_id);
-            let placed_plugin = match PlacedPlugin::from_plugin_dir(&plugin_dir) {
+            let placed_plugin = PlacedPlugin::from_plugin_dir(&plugin_dir);
+            // 内置条目按来源身份查表（来源是条目唯一身份，ADR 0006）：查不到即
+            // 非内置来源，或该 id 已从内置清单移除——不判定、不重建。
+            let builtin = match PluginSource::parse(&entry.source) {
+                Some(PluginSource::Builtin(id)) => builtin::find_by_id(&id),
+                _ => None,
+            };
+            if let Some(builtin) = builtin {
+                // 读不出来即视为过期：副本缺失或损坏都靠启动时的重建自愈。
+                let stale = match &placed_plugin {
+                    Ok(placed) => !placed.matches_embedded(builtin),
+                    Err(_) => true,
+                };
+                if stale {
+                    stale_builtins.insert(entry.source.as_str());
+                }
+            }
+            let placed_plugin = match placed_plugin {
                 Ok(placed_plugin) => placed_plugin,
                 Err(err) => {
                     plugins.insert(plugin_id, PluginState::Error(err.to_string()));
@@ -401,18 +434,8 @@ impl PluginService {
             return Ok(());
         }
 
-        // 筛选出配置中缺失的内置插件：随后的安装管线会为其落位并补写条目。
-        let missing_builtins: Vec<String> = BUILTINS
-            .iter()
-            .filter(|plugin| !plugin_entries.iter().any(|entry| entry.id == plugin.id))
-            .map(|plugin| plugin.source())
-            .collect();
-
-        for builtin_source in missing_builtins {
-            if let Err(err) = self.add_plugin(store, &builtin_source) {
-                log::warn!("failed to install builtin plugin {builtin_source}: {err}");
-            }
-        }
+        // 注册表就位后再动落位副本：重建要写回注册表，顺序反了会覆盖刚装载的版本。
+        self.refresh_builtins(store, &plugin_entries, &stale_builtins);
         Ok(())
     }
 
