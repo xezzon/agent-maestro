@@ -876,6 +876,384 @@ fn startup_installs_missing_builtin_plugin_like_any_other_source() {
     assert_eq!(plugin_record(&views, builtin::BUILTIN_PI_ID).error, None);
 }
 
+/// 升级后首次启动即生效（ADR 0024）：落位 wasm 与内嵌字节不同即视为过期，
+/// 启动时按内嵌字节重建——用户不必手动「重新加载」。
+#[test]
+fn startup_rebuilds_a_builtin_plugin_whose_placed_wasm_differs_from_the_embedded_bytes() {
+    let home = temp_home();
+    let store = store_at(home.path());
+    let maestro_paths = Paths::get();
+    let service = test_service(home.path());
+
+    service.startup(&store).unwrap();
+    let placed_wasm = maestro_paths.plugin_dir("pi").join(PLACED_WASM);
+    let source = builtin::source_of(builtin::BUILTIN_PI_ID);
+
+    // 插件配置先落好：重建逐文件覆盖宿主产物，不碰它（ADR 0018）。
+    store
+        .with_write(|s| {
+            s.set_variables(BTreeMap::from([(
+                "HOST".to_owned(),
+                "api.example.com".to_owned(),
+            )]))
+        })
+        .unwrap();
+    let config = PluginConfig {
+        variables: BTreeMap::from([("HOST".to_owned(), "gateway.local".to_owned())]),
+        form: Some(serde_json::json!({"model": "kimi"})),
+    };
+    service.set_config(&store, &source, &config).unwrap();
+
+    // 模拟旧版本：落位的 wasm 换成了别的字节（判定只看字节，不看它是否合法）。
+    fs::write(&placed_wasm, b"older wasm bytes").unwrap();
+
+    service.startup(&store).unwrap();
+
+    assert_eq!(
+        fs::read(&placed_wasm).unwrap(),
+        builtin::PI_WASM.to_vec(),
+        "落位 wasm 已按内嵌字节重建"
+    );
+    let views = service.list(&store).unwrap();
+    assert_eq!(
+        plugin_record(&views, builtin::BUILTIN_PI_ID).error,
+        None,
+        "重建后条目不再有错误"
+    );
+    assert_eq!(
+        snapshot(&store).plugins.len(),
+        builtin::BUILTINS.len(),
+        "重建不改配置条目"
+    );
+    assert_eq!(
+        service.get_config(&store, &source).unwrap(),
+        config,
+        "重建不冲掉插件配置"
+    );
+}
+
+/// 落位 manifest 与内嵌原文不同时同样重建（ADR 0024）：重建后配置目录与表单
+/// 声明回到内嵌 manifest 的样子。
+#[test]
+fn startup_rebuilds_a_builtin_plugin_whose_placed_manifest_differs_from_the_embedded_bytes() {
+    let home = temp_home();
+    let store = store_at(home.path());
+    let maestro_paths = Paths::get();
+    let service = test_service(home.path());
+
+    service.startup(&store).unwrap();
+    let id = builtin::BUILTIN_CLAUDE_CODE_ID;
+    let placed_manifest = maestro_paths.plugin_dir(id).join(PLACED_MANIFEST);
+
+    // 篡改落位 manifest 的表单声明：模拟旧版本随包分发的那一份。
+    let mut tampered: serde_json::Value =
+        serde_json::from_str(builtin::CLAUDE_CODE_MANIFEST_JSON).unwrap();
+    tampered["settings_schema"]["required"] = serde_json::json!([]);
+    fs::write(&placed_manifest, serde_json::to_string(&tampered).unwrap()).unwrap();
+
+    service.startup(&store).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(&placed_manifest).unwrap(),
+        builtin::CLAUDE_CODE_MANIFEST_JSON,
+        "落位 manifest 已按内嵌原文重建"
+    );
+    let views = service.list(&store).unwrap();
+    let view = plugin_record(&views, id);
+    assert_eq!(view.error, None);
+    let schema = view
+        .settings_schema
+        .as_ref()
+        .expect("重建后表单声明来自新的 manifest");
+    assert_eq!(
+        schema["required"],
+        serde_json::json!(["provider_slug"]),
+        "列表暴露的表单声明来自新 manifest"
+    );
+}
+
+/// 落位副本损坏到装载失败（条目进错误态）时，启动把它重建回来：错误态自愈。
+#[test]
+fn startup_recovers_a_builtin_plugin_whose_placed_copy_failed_to_load() {
+    let home = temp_home();
+    let store = store_at(home.path());
+    let maestro_paths = Paths::get();
+    let service = test_service(home.path());
+
+    service.startup(&store).unwrap();
+    let placed_manifest = maestro_paths.plugin_dir("pi").join(PLACED_MANIFEST);
+
+    // 破坏到装载失败：manifest 不是合法 JSON，解析必然失败。
+    fs::write(&placed_manifest, "{ not json").unwrap();
+
+    service.startup(&store).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(&placed_manifest).unwrap(),
+        builtin::PI_MANIFEST_JSON,
+        "损坏的落位副本已按内嵌原文重建"
+    );
+    let views = service.list(&store).unwrap();
+    let view = plugin_record(&views, builtin::BUILTIN_PI_ID);
+    assert_eq!(view.error, None, "错误态自愈：{:?}", view.error);
+    assert!(
+        view.config_dir.is_some(),
+        "重建后条目回到已装载态，而不是错误态"
+    );
+}
+
+/// 落位目录被误删、配置条目还在时自动重建（ADR 0024）：读不出来即视为过期。
+#[test]
+fn startup_rebuilds_a_builtin_plugin_whose_placed_dir_is_gone() {
+    let home = temp_home();
+    let store = store_at(home.path());
+    let maestro_paths = Paths::get();
+    let service = test_service(home.path());
+
+    service.startup(&store).unwrap();
+    let dir = maestro_paths.plugin_dir("pi");
+    fs::remove_dir_all(&dir).unwrap();
+
+    service.startup(&store).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(dir.join(PLACED_MANIFEST)).unwrap(),
+        builtin::PI_MANIFEST_JSON,
+        "落位目录已重建"
+    );
+    assert_eq!(
+        fs::read(dir.join(PLACED_WASM)).unwrap(),
+        builtin::PI_WASM.to_vec()
+    );
+    let views = service.list(&store).unwrap();
+    assert_eq!(plugin_record(&views, builtin::BUILTIN_PI_ID).error, None);
+}
+
+/// 禁用中的内置插件同样重建（ADR 0024），且禁用状态保持不变——重建不替用户
+/// 启用插件，也不装载它。
+#[test]
+fn startup_rebuilds_a_disabled_builtin_plugin_without_enabling_it() {
+    use crate::provider::Protocol;
+
+    let home = temp_home();
+    let store = store_at(home.path());
+    let maestro_paths = Paths::get();
+    let service = test_service(home.path());
+    let source = builtin::source_of(builtin::BUILTIN_PI_ID);
+
+    service.startup(&store).unwrap();
+    service.disable(&store, &source).unwrap();
+
+    let placed_wasm = maestro_paths.plugin_dir("pi").join(PLACED_WASM);
+    fs::write(&placed_wasm, b"older wasm bytes").unwrap();
+
+    service.startup(&store).unwrap();
+
+    assert_eq!(
+        fs::read(&placed_wasm).unwrap(),
+        builtin::PI_WASM.to_vec(),
+        "禁用中的内置插件同样重建"
+    );
+    assert!(
+        !plugin_entry(&snapshot(&store).plugins, builtin::BUILTIN_PI_ID).enabled,
+        "禁用状态保持不变"
+    );
+    let views = service.list(&store).unwrap();
+    let view = plugin_record(&views, builtin::BUILTIN_PI_ID);
+    assert!(!view.enabled);
+    assert_eq!(view.error, None);
+
+    // 重建不装载：禁用中的插件仍不参与投影。
+    let providers = BTreeMap::from([(
+        "gateway".to_owned(),
+        Provider {
+            base_url: BTreeMap::from([(
+                Protocol::OpenaiCompletions,
+                "https://api.example.com/v1".to_owned(),
+            )]),
+            ..Provider::default()
+        },
+    )]);
+    let reports = service
+        .write_providers(&providers, &BTreeMap::new(), &ResolvedSecrets::new())
+        .unwrap();
+    let pi = plugin_outcome(&reports, builtin::BUILTIN_PI_ID);
+    assert_eq!(
+        pi.status,
+        ProjectionStatus::Skipped,
+        "重建后仍不装载：{:?}",
+        pi.reason
+    );
+    assert_eq!(pi.reason.as_deref(), Some("插件已禁用"));
+}
+
+/// 重建失败不阻塞启动（ADR 0024）：条目停在错误态，下次启动自动重试并恢复。
+#[test]
+fn startup_keeps_going_when_rebuilding_a_builtin_copy_fails() {
+    let home = temp_home();
+    let store = store_at(home.path());
+    let maestro_paths = Paths::get();
+    let service = test_service(home.path());
+
+    service.startup(&store).unwrap();
+    let dir = maestro_paths.plugin_dir("pi");
+    // 落位 wasm 换成同名目录：重建写不进去（逐文件覆盖，见 ADR 0018）。
+    fs::remove_file(dir.join(PLACED_WASM)).unwrap();
+    fs::create_dir(dir.join(PLACED_WASM)).unwrap();
+
+    service.startup(&store).unwrap();
+
+    let views = service.list(&store).unwrap();
+    assert!(
+        plugin_record(&views, builtin::BUILTIN_PI_ID)
+            .error
+            .is_some(),
+        "重建失败时条目停在错误态"
+    );
+
+    // 修好落位目录：下次启动自动重试并恢复。
+    fs::remove_dir(dir.join(PLACED_WASM)).unwrap();
+    service.startup(&store).unwrap();
+
+    let views = service.list(&store).unwrap();
+    assert_eq!(
+        plugin_record(&views, builtin::BUILTIN_PI_ID).error,
+        None,
+        "下次启动重试并恢复"
+    );
+    assert_eq!(
+        fs::read(dir.join(PLACED_WASM)).unwrap(),
+        builtin::PI_WASM.to_vec(),
+        "落位副本已按内嵌字节重建"
+    );
+}
+
+/// 内嵌字节未变时不重写落位目录（ADR 0024）：没有无谓的磁盘写入。
+///
+/// 用日志窗口而不是 mtime 断言：落位走临时文件 + rename，mtime 断言有时间精度
+/// 导致的假通过风险。
+#[test]
+fn startup_does_not_rewrite_an_unchanged_builtin_placed_copy() {
+    let home = temp_home();
+    let store = store_at(home.path());
+    let service = test_service(home.path());
+
+    let first = crate::logging::capture::capture_window();
+    service.startup(&store).unwrap();
+    assert!(
+        first
+            .lines()
+            .iter()
+            .any(|line| line.contains("placed plugin:")),
+        "首次启动补装内置插件，确实写了落位目录"
+    );
+    drop(first);
+
+    let second = crate::logging::capture::capture_window();
+    service.startup(&store).unwrap();
+    assert!(
+        !second
+            .lines()
+            .iter()
+            .any(|line| line.contains("placed plugin:")),
+        "与内嵌字节一致时不重写落位目录：{:?}",
+        second.lines()
+    );
+}
+
+/// 一个内置插件重建失败不影响另一个（ADR 0024）：两者各自独立判定与重建。
+#[test]
+fn startup_rebuilds_each_builtin_plugin_independently() {
+    let home = temp_home();
+    let store = store_at(home.path());
+    let maestro_paths = Paths::get();
+    let service = test_service(home.path());
+
+    service.startup(&store).unwrap();
+    // pi 的落位 wasm 换成同名目录：重建必然写不进去。
+    let pi_wasm = maestro_paths.plugin_dir("pi").join(PLACED_WASM);
+    fs::remove_file(&pi_wasm).unwrap();
+    fs::create_dir(&pi_wasm).unwrap();
+    // claude-code 的落位 wasm 换成别的字节：重建必然发生。
+    let claude_wasm = maestro_paths
+        .plugin_dir(builtin::BUILTIN_CLAUDE_CODE_ID)
+        .join(PLACED_WASM);
+    fs::write(&claude_wasm, b"older wasm bytes").unwrap();
+
+    service.startup(&store).unwrap();
+
+    let views = service.list(&store).unwrap();
+    assert!(
+        plugin_record(&views, builtin::BUILTIN_PI_ID)
+            .error
+            .is_some(),
+        "重建失败的那个仍停在错误态"
+    );
+    assert_eq!(
+        plugin_record(&views, builtin::BUILTIN_CLAUDE_CODE_ID).error,
+        None,
+        "另一个照常重建，不受牵连"
+    );
+    assert_eq!(
+        fs::read(&claude_wasm).unwrap(),
+        builtin::CLAUDE_CODE_WASM.to_vec(),
+        "另一个的落位副本已重建"
+    );
+}
+
+/// 条目引用了已从内置清单移除的 id 时维持原状（ADR 0024）：不判定、不重建、
+/// 不改动——无从查表就不动。
+#[test]
+fn startup_leaves_an_entry_of_an_removed_builtin_id_untouched() {
+    let home = temp_home();
+    let maestro_paths = Paths::get();
+    fs::create_dir_all(maestro_paths.maestro_dir()).unwrap();
+    fs::write(
+        maestro_paths.config_path(),
+        r#"{"version":1,"providers":{},"plugins":[{"source":"builtin:ghost","enabled":true,"id":"ghost"}]}"#,
+    )
+    .unwrap();
+    let store = store_at(home.path());
+    let service = test_service(home.path());
+
+    service.startup(&store).unwrap();
+
+    let plugins = snapshot(&store).plugins;
+    assert_eq!(
+        plugins.len(),
+        builtin::BUILTINS.len() + 1,
+        "未知内置 id 的条目原样保留"
+    );
+    let ghost = plugin_entry(&plugins, "ghost");
+    assert_eq!(ghost.source, "builtin:ghost");
+    assert!(
+        !maestro_paths.plugin_dir("ghost").exists(),
+        "未知内置 id 不落位、不重建"
+    );
+}
+
+/// 范围只到内置来源（ADR 0024）：https 来源的落位副本在启动时不被改写——
+/// 它们没有权威基准，改不改由用户自己决定。
+#[test]
+fn startup_leaves_the_placed_copy_of_a_non_builtin_source_untouched() {
+    let home = temp_home();
+    let store = store_at(home.path());
+    let maestro_paths = Paths::get();
+    let service = stub_service(home.path(), https_stub("pi2"));
+    service.add_plugin(&store, MANIFEST_URL).unwrap();
+
+    let placed_wasm = maestro_paths.plugin_dir("pi2").join(PLACED_WASM);
+    fs::write(&placed_wasm, b"third-party bytes").unwrap();
+
+    service.startup(&store).unwrap();
+
+    assert_eq!(
+        fs::read(&placed_wasm).unwrap(),
+        b"third-party bytes".to_vec(),
+        "第三方来源的落位副本不被启动时悄悄改写"
+    );
+}
+
 /// 内置来源按 source 精确分派（issue #56）：此前任何 `builtin:` 来源都返回 pi 的
 /// manifest 与 wasm，`builtin:claude-code` 会静默落位成 pi。这条回归钉住分派行为。
 #[test]
