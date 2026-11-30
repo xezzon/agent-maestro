@@ -28,7 +28,8 @@
     "antd": "^6.6.2",
     "dayjs": "^1.11.23",
     "react": "^19.1.0",
-    "react-dom": "^19.1.0"
+    "react-dom": "^19.1.0",
+    "react-error-boundary": "^6.1.6"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

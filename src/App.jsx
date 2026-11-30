@@ -1,23 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import { Layout, Menu } from "antd";
-import PluginsPage from "@/pages/plugins";
-import PluginConfigPage from "@/pages/plugin-config";
-import PreferencesPage from "@/pages/preferences";
-import ProvidersPage from "@/pages/provider";
+import PageOutlet from "@/pages/PageOutlet";
 import { listPlugins } from "@/api/plugins";
 import { usePreferences } from "@/preferences/PreferencesProvider";
-import { currentPluginOf, pluginNavItems } from "./navigation";
+import { NAV_BOTTOM_ITEMS, NAV_MAIN_ITEMS, pluginNavItems } from "./navigation";
 import { createLatestRequestGate } from "./latestRequest";
 import "./App.css";
 
 const { Sider, Content } = Layout;
-
-// 侧边栏结构：品牌置顶，普通菜单居中，功能性入口置底（见 issue #34）。
-const NAV_MAIN_ITEMS = [{ key: "providers", label: "Provider" }];
-const NAV_BOTTOM_ITEMS = [
-  { key: "plugins", label: "Plugins" },
-  { key: "preferences", label: "偏好" },
-];
 
 function App() {
   const [current, setCurrent] = useState("providers");
@@ -69,8 +59,6 @@ function App() {
       ? [...NAV_MAIN_ITEMS, { type: "divider" }, ...navItems]
       : NAV_MAIN_ITEMS;
 
-  const currentPlugin = currentPluginOf(plugins, current);
-
   return (
     <Layout className="app-shell">
       <Sider theme={appearance} width={200} className="app-sider">
@@ -92,22 +80,15 @@ function App() {
       </Sider>
       <Layout>
         <Content className="app-content">
-          {current === "providers" && <ProvidersPage plugins={plugins} />}
-          {current === "plugins" && (
-            <PluginsPage
-              plugins={plugins}
-              loading={pluginsLoading}
-              loadError={pluginsError}
-              onReload={reloadPlugins}
-            />
-          )}
-          {current === "preferences" && <PreferencesPage />}
-          {currentPlugin && (
-            <PluginConfigPage
-              key={currentPlugin.source}
-              plugin={currentPlugin}
-            />
-          )}
+          {/* 所有页面都从这里进：页面级错误边界只包住当前页，某页渲染失败
+              不影响侧边栏与其它页（issue #103）。 */}
+          <PageOutlet
+            current={current}
+            plugins={plugins}
+            pluginsLoading={pluginsLoading}
+            pluginsError={pluginsError}
+            onReloadPlugins={reloadPlugins}
+          />
         </Content>
       </Layout>
     </Layout>

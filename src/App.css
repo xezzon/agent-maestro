@@ -86,6 +86,13 @@ body {
   white-space: pre-wrap;
 }
 
+/* 页面降级态的错误摘要（src/components/PageErrorBoundary.jsx）：等宽字体，
+   长串也能换行，不把「重试」按钮挤出屏幕（issue #103）。 */
+.error-summary {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  overflow-wrap: anywhere;
+}
+
 .protocol-radios {
   display: flex;
   flex-direction: column;

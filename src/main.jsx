@@ -83,7 +83,13 @@ function ThemedApp() {
   );
 }
 
-ReactDOM.createRoot(document.getElementById("root")).render(
+// 渲染错误带组件栈落盘（ADR 0008）：React 19 的默认 `onCaughtError` 只记错误
+// 本身，`errorInfo.componentStack` 被丢弃——日志里就看不出是哪一层组件出错。
+// 这里补上组件栈：仍是 `console.error`，仍走上面的既有镜像，不新增上报通道。
+ReactDOM.createRoot(document.getElementById("root"), {
+  onCaughtError: (error, errorInfo) =>
+    console.error(error, errorInfo.componentStack ?? ""),
+}).render(
   <React.StrictMode>
     <PreferencesProvider>
       <ThemedApp />
