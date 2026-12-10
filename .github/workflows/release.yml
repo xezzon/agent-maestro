@@ -158,9 +158,9 @@ jobs:
       # - cargo home 条目跨平台共享，不带 os/arch 前缀：registry 里是 `.crate` 源码包，
       #   与 rustc 版本和平台都无关；Check 在 main 上的推送持续续它的 TTL（7 天不访问即驱逐），
       #   各平台的 Release 都读它。
-      # - 产物条目按 profile 分开（本工作流 `cargo-release-`，Check 用 `cargo-test-`）：
-      #   两边的 target 目录内容互不通用，而 actions/cache 在主键精确命中时会跳过保存 ——
-      #   共用一个 key 会让先跑的一方把另一方的产物永久挡在缓存之外。
+      # - 产物条目按 profile 分开（本工作流 `cargo-release-`，Check 用 `cargo-clippy-`
+      #   与 `cargo-test-`）：各边的 target 目录内容互不通用，而 actions/cache 在主键精确
+      #   命中时会跳过保存 —— 共用一个 key 会让先跑的一方把另一方的产物永久挡在缓存之外。
       # - 产物 key 里除 Cargo.lock 哈希还有 rust-toolchain.toml 哈希：只升工具链时换新 key，
       #   避免「恢复旧产物 → 全量重编 → 保存又被跳过」的死循环。
       # - restore-keys 收窄到本平台本 profile：Cargo.lock 变化后仍能部分复用旧产物。

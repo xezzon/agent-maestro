@@ -47,14 +47,24 @@ jobs:
       - name: Build
         run: pnpm build
 
-  rust:
-    name: Rust (fmt, clippy, test)
+  # 静态检查与测试拆成两个 job 并行（ADR 0009）：clippy 与 test 用不同驱动与参数，
+  # 串在一个 job 里只是把两段耗时相加；拆开后墙钟取两者较大值，代价是各自再付一次
+  # 系统依赖安装与缓存恢复——这两步在两个并行 job 里同时发生，不进关键路径。
+  # 缓存也必须按 job 分开：check 模式（clippy）与 build 模式（test）的依赖是不同的
+  # 单元（cargo 用不同的 `-C metadata` 区分），只恢复其中一份，另一边就要把整棵依赖
+  # 树重建一遍。所以两个 job 各写自己 profile 的那份条目（cargo-clippy / cargo-test）；
+  # check 模式只产出 rmeta，条目比 build 模式的小。写入门控、命中跳过与旧条目驱逐仍在
+  # rust-cache-save 里。
+  #
+  # 两个 job 都需要 actions: write 来删除缓存。job 级 permissions 覆盖工作流级的
+  # `contents: read`，故须在每个 job 里把 contents 再列一遍。这会授予执行 PR 代码的
+  # job 写权限，但驱逐步骤由 write 开关门控（只在 push 到 main 时传 true），凭据只在
+  # 那一步的 env 里注入：非 main 运行（含 PR）走不到它，fork PR 更是会被 GitHub 强制
+  # 降级为只读。
+  rust-clippy:
+    name: Rust (fmt, clippy)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    # 删除缓存需要 actions: write。job 级 permissions 覆盖工作流级的 contents: read，
-    # 故须在这里把 contents 再列一遍。这一步授予会执行 PR 代码的 job 写权限，但 cache-save
-    # 里的驱逐步骤由 write 开关门控（本 job 只在 push 到 main 时传 true），凭据只在那个
-    # 步骤的 env 里注入：非 main 运行（含 PR）走不到它，fork PR 更是会被 GitHub 强制降级为只读。
+    timeout-minutes: 15
     permissions:
       contents: read
       actions: write
@@ -62,8 +72,8 @@ jobs:
       run:
         working-directory: src-tauri
     env:
-      # CI 不需要增量编译：job 内 clippy 与 test 用不同驱动与参数、互不共享产物，
-      # 跨运行靠缓存。关掉它能省下 target/debug 里那一大块增量数据，恢复与保存都更快。
+      # CI 不需要增量编译：跨运行靠缓存，而它会在 target/debug 里留下可观的一块增量
+      # 数据，拖慢每次缓存的恢复与保存。
       CARGO_INCREMENTAL: "0"
     steps:
       # 插件 wasm 在宿主构建（build.rs）时编译，会运行插件的 Cargo build scripts，
@@ -72,24 +82,24 @@ jobs:
         with:
           persist-credentials: false
 
+      # 与 rust-test 的安装列表保持一致：两个 job 编译同一套依赖。
       - name: Install Tauri Linux dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
 
-      # GitHub 托管的运行器包含最新版本的 Rust 工具链。
+      # 首次 cargo 调用会按 rust-toolchain.toml 自动安装固定版本的工具链。
       - name: Output rust version for educational purposes
         run: |
           rustc --version
           cargo --version
 
-      # 缓存约定与实现见 .github/actions/rust-cache-restore（恢复）与 rust-cache-save（保存 + 驱逐）；
-      # 本 job 只负责传 profile 与「main 才写」的开关。
+      # 缓存约定与实现见 .github/actions/rust-cache-restore；本 job 用 cargo-clippy 这一份。
       - name: Restore caches
         id: cache
         uses: ./.github/actions/rust-cache-restore
         with:
-          profile: cargo-test
+          profile: cargo-clippy
 
       - name: Format
         run: cargo fmt --check
@@ -97,10 +107,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
-      - name: Test
-        run: cargo test --locked
-
-      # SDK crate 是独立 package（无 workspace 覆盖），单独跑 fmt / clippy / test；
+      # SDK crate 是独立 package（无 workspace 覆盖），单独跑 fmt / clippy；
       # 作为库 crate 不提交 Cargo.lock，故不用 --locked。
       - name: Format (maestro-plugin-sdk)
         run: cargo fmt --check
@@ -109,6 +116,57 @@ jobs:
       - name: Clippy (maestro-plugin-sdk)
         run: cargo clippy --all-targets -- -D warnings
         working-directory: crates/maestro-plugin-sdk
+
+      # 与 rust-test 的 save 同构，只是 profile 不同（见上）。
+      - name: Save caches
+        uses: ./.github/actions/rust-cache-save
+        with:
+          profile: cargo-clippy
+          write: ${{ github.ref == 'refs/heads/main' }}
+          evict: 'true'
+          home-hit: ${{ steps.cache.outputs.home-hit }}
+          home-key: ${{ steps.cache.outputs.home-key }}
+          artifact-hit: ${{ steps.cache.outputs.artifact-hit }}
+          artifact-key: ${{ steps.cache.outputs.artifact-key }}
+
+  rust-test:
+    name: Rust (test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: write
+    defaults:
+      run:
+        working-directory: src-tauri
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      # 插件 wasm 在宿主构建（build.rs）时编译，会运行插件的 Cargo build scripts，
+      # 不得保留 GITHUB_TOKEN 凭据。
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # 与 rust-clippy 的安装列表保持一致：两个 job 编译同一套依赖。
+      - name: Install Tauri Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+
+      - name: Output rust version for educational purposes
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Restore caches
+        id: cache
+        uses: ./.github/actions/rust-cache-restore
+        with:
+          profile: cargo-test
+
+      - name: Test
+        run: cargo test --locked
 
       # `write_atomic` 的失败分支只能在宿主上测（wasm 里造不出这些 IO 错误），
       # 若只跑 fmt / clippy，这些测试永远不会执行。

@@ -6,9 +6,11 @@ description: 恢复 cargo home 与指定 profile 的 Cargo 构建产物缓存。
 # - cargo home 条目不带 os/arch 前缀：registry 里是 `.crate` 源码包，与 rustc 版本和平台都无关，
 #   各工作流、各平台都读它；跨 OS 恢复必须在缓存步骤上开 `enableCrossOsArchive`：
 #   该输入默认 false、只允许同 OS 恢复归档，不开则 Windows 永远读不到 Linux 写出的条目。
-# - 产物条目按 profile 分开（Check 用 `cargo-test-`，Release 用 `cargo-release-`）：两边的
-#   target 目录内容互不通用，而 actions/cache 在主键精确命中时会跳过保存 ——
-#   共用一个 key 会让先跑的一方把另一方的产物永久挡在缓存之外。
+# - 产物条目按 profile 分开（Check 的 fmt/clippy 用 `cargo-clippy-`、test 用 `cargo-test-`，
+#   Release 用 `cargo-release-`）：各边的 target 目录内容互不通用，而 actions/cache 在主键
+#   精确命中时会跳过保存 —— 共用一个 key 会让先跑的一方把另一方的产物永久挡在缓存之外。
+#   clippy 与 test 也必须分开：check 模式与 build 模式在同一份依赖上是不同的单元（cargo
+#   用不同的 `-C metadata` 区分），只恢复其中一份，另一边就要把整棵依赖树重建一遍。
 # - 产物 key 里除 Cargo.lock 哈希还有 rust-toolchain.toml 哈希：只升工具链时换新 key，
 #   避免「恢复旧产物 → 全量重编 → 保存又被跳过」的死循环。
 # - 还带 src-tauri/Cargo.toml 哈希：profile 覆盖（如 Cranelift 的 opt-level，见 ADR 0009）
@@ -21,7 +23,7 @@ description: 恢复 cargo home 与指定 profile 的 Cargo 构建产物缓存。
 
 inputs:
   profile:
-    description: 产物缓存 profile。Check 传 cargo-test，Release 传 cargo-release。
+    description: 产物缓存 profile。Check 的 clippy job 传 cargo-clippy、test job 传 cargo-test，Release 传 cargo-release。
     required: true
 
 outputs:

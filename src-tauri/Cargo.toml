@@ -60,6 +60,17 @@ keyring = { version = "3", features = ["windows-native"] }
 # vendored：D-Bus 客户端库（libdbus）就地编译，Linux CI 不必预装 libdbus 开发包。
 keyring = { version = "3", features = ["sync-secret-service", "crypto-rust", "vendored"] }
 
+# dev/test 的产物体积由 debuginfo 主导：本地实测 610 MB 的测试二进制里九成是
+# `.debug_*`，CI 的产物缓存条目（2.25 GB）也大半是它们，而恢复时解压要 58 秒。
+# line-tables-only 保留文件与行号（panic 与 backtrace 仍能定位到行），丢掉变量与
+# `.debug_str`：同一份 clean build 的 target 从 7.4 GB 降到 4.5 GB（ADR 0009）。
+# 写在这里而不是只写 [profile.test]：cargo test 的依赖跟随 test profile，只改
+# test 就会与 build 分叉，本地在 tauri dev 与 cargo test 之间切换要重编整棵依赖树。
+# 代价是本地调试器里看不到局部变量，需要时用 CARGO_PROFILE_DEV_DEBUG=2 覆盖。
+# release 本来不带 debuginfo，不受影响。
+[profile.dev]
+debug = "line-tables-only"
+
 # dev/test 下依赖默认 opt-level=0，Cranelift 自身以未优化代码运行，把一份约 1 MB
 # 的内置插件组件编译成机器码要 9 秒；优化后约 1.5 秒。test profile 继承 dev，
 # 这条覆盖同时作用于本地测试与 CI 的 Test 步（ADR 0009）。release 本来就是
