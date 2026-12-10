@@ -74,7 +74,9 @@ API Key 写进 `~/.dsh/.env` 的 `MAESTRO_<SLUG>` 变量（slug 转大写、`-` 
 - 两条 slug 派生到同一个 route id 时（`my-gateway` 与 `my_gateway`），**本次投影整体失败**并点名两个 slug：route id 撞车会让两条接入共用一把钥匙（API Key 变量名也随之相同）。
 - API Key 为空（本地网关）时：不写变量、不写 `apiKeyEnv`。dsh 因此不会因为缺凭据报错。
 
-`.env` 是用户文件，插件只做**行级重建**：先删掉全部 `MAESTRO_` 前缀的行（`export MAESTRO_…` 也算），再按当前 Provider 列表追加；其余行、注释与顺序原样保留；文件不存在则创建。值用单引号包裹（`.env` 里唯一能原样保住 `+ / = \ "` 的写法；Node 的 env 解析器在引号里不认转义，故含单引号的 API Key 改双引号，同时含单引号与双引号/反斜杠时无法原样表示，交给失败语义）。
+`.env` 是用户文件，插件只做**受管声明重建**：先删掉全部 `MAESTRO_` 前缀的声明（`export MAESTRO_…` 也算），再按当前 Provider 列表追加；其余内容（注释、顺序、CRLF 行尾）原样保留，仅在文件末行缺换行时补一个分隔换行；文件不存在则创建。dsh 的 dotenv 解析器允许引号值跨多行，故按「声明」而不是「物理行」切分——跨行值里出现 `MAESTRO_` 的行属于该值，不会被误删。值用单引号包裹（`.env` 里唯一能原样保住 `+ / = \ "` 的写法；Node 的 env 解析器在引号里不认转义，故含单引号的 API Key 改双引号，同时含单引号与双引号/反斜杠时无法原样表示，交给失败语义）。
+
+> WASI 组件拿不到 chmod：插件用 tmp + rename 替换 `.env` 后，权限退回宿主默认（通常 0644）。若你手动把 `.env` 收紧到 0600，下一次投影会把它放宽，需要重新收紧。
 
 > **API Key 改动要重启 dsh 才生效。** dsh 在启动时读 `.env`，改动不会热生效。这条没有 UI 通道，只能写在本文与 ADR 里。
 
@@ -98,7 +100,7 @@ API Key 写进 `~/.dsh/.env` 的 `MAESTRO_<SLUG>` 变量（slug 转大写、`-` 
 
 `llm-pi-ai` 条目不存在时插入完整条目，并写 `name: "@deepseek-ai/dsh-llm-pi-ai"`——dsh 按 id 定位插件，`name` 与实际包名不符时会 warn 并跳过该条目。条目已存在时**保留它原有的 `name`**。
 
-写入用 tmp + rename 原子替换。
+写入用 tmp + rename 原子替换；patch 落盘失败时 `.env` 会回滚成旧内容（原本不存在就删掉），不留「新 `.env` + 旧 patch」的中间态。
 
 ## 失败语义
 
@@ -106,7 +108,8 @@ API Key 写进 `~/.dsh/.env` 的 `MAESTRO_<SLUG>` 变量（slug 转大写、`-` 
 
 | 情形 | 失败原因 |
 | --- | --- |
-| profile 目录不存在 | 点名 profile，并列出 `profiles/` 下实际存在的目录名 |
+| `profiles/` 根目录不存在（dsh 未初始化） | 不算失败：创建 `profiles/<profile>/` 后照常投影 |
+| `profiles/` 已存在但目标 profile 不存在 | 点名 profile，并列出 `profiles/` 下实际存在的目录名 |
 | `cordis.patch.yml` 不是合法 YAML | 解析器的可读原因（含行号） |
 | `cordis.patch.yml` 的顶层不是数组 | 说明 dsh 的 patch 层应当是数组 |
 | `llm-pi-ai` 条目里的 `config` / `config.providers` 不是映射 | 点名是哪一段结构不对 |
@@ -115,7 +118,7 @@ API Key 写进 `~/.dsh/.env` 的 `MAESTRO_<SLUG>` 变量（slug 转大写、`-` 
 
 单条 Provider 的问题（模型列表为空）→ 逐条跳过，记一条 warning，其余照常投影。
 
-**插件不创建 profile 目录**：profile 目录不存在即失败，免得在 `~/.dsh/profiles/` 下留下半成品目录。
+**dsh 未初始化时不报失败**：`profiles/` 根目录不存在（从未跑过 dsh）时，插件创建 `profiles/<profile>/` 并写入 patch——dsh 之后初始化该 profile 时只补缺的文件，已有的 `cordis.patch.yml` 会被沿用。`profiles/` 已存在时不替用户新建 profile：目标 profile 缺失即失败并列出可用目录（防止表单把名字写错）。
 
 ## 其它约定
 

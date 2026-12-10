@@ -6,9 +6,9 @@
 
 ## 一、为什么写 profile 的 patch，而不是 home 级 patch
 
-dsh 的 patch 层有 home 级（`$DSH_HOME/cordis.patch.yml`）与 profile 级（`$DSH_HOME/profiles/<profile>/cordis.patch.yml`）两处，profile 级的后应用、优先级更高。**决定只写 profile 级**，且落点由插件表单的 `profile` 字段决定（默认 `web`）。
+dsh 的 patch 层有 home 级（`$DSH_HOME/cordis.patch.yml`）与 profile 级（`$DSH_HOME/profiles/<profile>/cordis.patch.yml`）两处，应用顺序是 bundle patch → profile patch → **home patch** → 命令行 overlay：**home 级后应用、优先级更高**。**决定只写 profile 级**，且落点由插件表单的 `profile` 字段决定（默认 `web`）。
 
-理由是 patch 的替换语义：dsh 的 patch 对目标条目的 `config` 是**整段替换而非深合并**。home 级 patch 一旦带上 `llm-pi-ai` 的 `config`，就会把 profile 层里用户与 dsh 模型页写入的整段配置顶掉——用户在 dsh 模型页配的 provider 会凭空消失，且模型页保存时会直接报错（它读到的 `config` 与它想写的不一致）。profile 级落点把爆炸半径限制在一个 profile 内：影响别的 profile 不会，用户切 profile 时看到的配置互不干扰。
+理由是 patch 的替换语义：dsh 的 patch 对目标条目的 `config` 是**整段替换而非深合并**。home 级 patch 一旦带上 `llm-pi-ai` 的 `config`，就会把 profile 层里用户与 dsh 模型页写入的整段配置顶掉——用户在 dsh 模型页配的 provider 会凭空消失，且模型页保存时会直接报错（它读到的 `config` 与它想写的不一致）。profile 级落点把爆炸半径限制在一个 profile 内：影响别的 profile 不会，用户切 profile 时看到的配置互不干扰。反过来也要承认：用户若已在 home 级 patch 里写了 `llm-pi-ai` 的 `config`，它会覆盖本插件的 profile 输出，本插件既无法阻止也不去改写那份文件。
 
 代价是一次投影只覆盖一个 profile：想在 `web` 与 `cli` 两个 profile 里都用同一批 Provider，得改表单里的 `profile` 各投影一次。这条限制写进插件 README。
 
@@ -30,6 +30,6 @@ API Key 写进 `~/.dsh/.env` 的 `MAESTRO_<SLUG>` 变量，provider 条目用 `a
 
 dsh 有自己的凭据存储（`.credentials.yaml`），但插件写不出它想要的样子：WASI 组件拿不到 `chmod`，新建文件只能是 0644，而 dsh 要求该文件 0600；dsh 又只在**首次存 key 时**才创建它，插件抢先建出来会让 dsh 的 credentials 服务失活（它见到已存在的文件就不再按自己的方式写）。两害相权，`.env` 是唯一插件能安全落笔的地方：它是普通的 dotenv 文件，权限宽松也不影响，且 dsh 启动时由 `process.loadEnvFile` 读进进程环境，`apiKeyEnv` 正是按环境变量名解析的。
 
-`.env` 的代价有两条，都写进插件 README：`.env` 在启动时被读进环境，**API Key 改动要重启 dsh 才生效**；`.env` 里落着明文，权限比 `.credentials.yaml` 宽。
+`.env` 的代价有三条，都写进插件 README：`.env` 在启动时被读进环境，**API Key 改动要重启 dsh 才生效**；`.env` 里落着明文，权限比 `.credentials.yaml` 宽；插件用 tmp + rename 替换 `.env`，而 WASI 拿不到 chmod，替换后文件权限退回宿主默认（通常 0644）——用户手动收紧过 `.env` 的，下一次投影会把它放宽，需要重新收紧。
 
 曾考虑并否决的形态：**为插件新增「预创建私有文件」的宿主能力**（让宿主以 0600 建好 `.credentials.yaml` 再交给插件写）——那是为一种接入方式给宿主开特例，且 `.credentials.yaml` 的内容格式属于 dsh 的凭据服务，插件写进去未必被它认。**把 API Key 直接写进 patch 文件**（如 `apiKey: sk-…`）——patch 文件是用户随时会翻、会贴到 issue 里的普通文本文件，明文 API Key 落进去等于泄露；ADR 0002 的「真值只在密钥链」也是同一条红线在 dsh 侧的对应要求。**用 dsh 的凭据服务 API 让 dsh 自己存**——插件是离线批处理，没有 dsh 进程可对话。

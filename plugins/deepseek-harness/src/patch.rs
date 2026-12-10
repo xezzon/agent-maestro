@@ -64,7 +64,12 @@ impl PatchFile {
         Ok(patch)
     }
 
-    /// 生效的那条 `llm-pi-ai` 条目（顶层数组里的元素）。
+    /// 生效的 `llm-pi-ai` 条目（顶层数组里的元素）。
+    ///
+    /// dsh 的 patch 逐条应用，且只替换**这一条出现过的顶层键**：后一条只带
+    /// `disabled` 时，前一条的 `config` 仍然生效。因此生效的 config 属于
+    /// **最后一个带 `config` 键的同 id 条目**；没有任何条目带 config 时，才落到
+    /// 最后一条同 id 条目上（向它补一个 config，不会顶掉谁）。
     fn target_entry(&self) -> Result<Option<Mapping>, String> {
         let Some(document) = self.file.document() else {
             return Ok(None);
@@ -72,12 +77,15 @@ impl PatchFile {
         let sequence = document
             .as_sequence()
             .ok_or_else(|| "cordis.patch.yml 的顶层不是 YAML 数组".to_owned())?;
-        let Some(index) = find_entry(&sequence) else {
+        let Some(index) = effective_entry(&sequence) else {
             return Ok(None);
         };
         let node = sequence
             .get(index)
             .ok_or_else(|| "cordis.patch.yml 的 llm-pi-ai 条目不见了".to_owned())?;
+        // 这里的 clone 与 `edit_entry` 里的几处 clone 是刻意依赖：yaml-edit 的
+        // 语法树节点可以从 `&self` 修改，克隆共享同一棵树，改副本即改原文。
+        // 不要把它们当成多余克隆删掉，否则投影会静默丢失。
         let entry = node
             .as_mapping()
             .cloned()
@@ -129,22 +137,30 @@ impl PatchFile {
     }
 }
 
-/// 找到 `id: llm-pi-ai` 的那一条（顶层数组里的元素）。
+/// 生效的 `llm-pi-ai` 条目在顶层数组里的下标。
 ///
-/// 取**最后一个**：dsh 的 patch 按顺序应用，同一条目后写覆盖先写，故最后
-/// 一条才是生效的那条。
-fn find_entry(sequence: &Sequence) -> Option<usize> {
-    let items: Vec<_> = sequence.values().enumerate().collect();
-    items
-        .iter()
-        .rev()
-        .find(|(_, node)| {
-            node.as_mapping()
-                .and_then(|mapping| mapping.get("id"))
-                .and_then(|id| id.as_scalar().map(|scalar| scalar.value()))
-                .is_some_and(|id| id == PLUGIN_ID)
-        })
-        .map(|(index, _)| *index)
+/// 取**最后一个带 `config` 键**的同 id 条目：后一条不带 config 时前一条的
+/// config 仍然生效，往后面那条写 config 会把前一条整段顶掉。没有条目带
+/// config 时退回最后一条同 id 条目。
+fn effective_entry(sequence: &Sequence) -> Option<usize> {
+    let mut last = None;
+    let mut last_with_config = None;
+    for (index, node) in sequence.values().enumerate() {
+        let Some(mapping) = node.as_mapping() else {
+            continue;
+        };
+        let id = mapping
+            .get("id")
+            .and_then(|id| id.as_scalar().map(|scalar| scalar.value()));
+        if id.as_deref() != Some(PLUGIN_ID) {
+            continue;
+        }
+        last = Some(index);
+        if mapping.get("config").is_some() {
+            last_with_config = Some(index);
+        }
+    }
+    last_with_config.or(last)
 }
 
 /// 校验 `llm-pi-ai` 条目的结构：`config` 与 `config.providers` 存在时必须是
@@ -175,10 +191,12 @@ fn edit_entry(entry: &Mapping, entries: &[ProviderEntry]) -> Result<(), String> 
             );
             return Ok(());
         }
-        Some(node) => node
-            .as_mapping()
-            .cloned()
-            .ok_or_else(|| "cordis.patch.yml 的 llm-pi-ai 条目里 config 不是映射".to_owned())?,
+        Some(node) => {
+            // 同 `target_entry`：clone 共享语法树，改副本即改原文，是刻意依赖。
+            node.as_mapping()
+                .cloned()
+                .ok_or_else(|| "cordis.patch.yml 的 llm-pi-ai 条目里 config 不是映射".to_owned())?
+        }
     };
 
     match config.get("providers") {
@@ -190,6 +208,7 @@ fn edit_entry(entry: &Mapping, entries: &[ProviderEntry]) -> Result<(), String> 
             Ok(())
         }
         Some(node) => {
+            // 同 `target_entry`：clone 共享语法树，改副本即改原文，是刻意依赖。
             let providers = node.as_mapping().cloned().ok_or_else(|| {
                 "cordis.patch.yml 的 llm-pi-ai 条目里 config.providers 不是映射".to_owned()
             })?;

@@ -1272,16 +1272,15 @@ fn builtin_source_dispatches_to_its_own_manifest_and_wasm() {
         BTreeSet::from(["pi", "claude-code", "deepseek-harness"]),
         "内置插件 id 集合"
     );
-    assert_ne!(
-        builtin::CLAUDE_CODE_WASM,
-        builtin::PI_WASM,
-        "两个内置产物必须是各自编译的 wasm"
-    );
-    assert_ne!(
-        builtin::DEEPSEEK_HARNESS_WASM,
-        builtin::PI_WASM,
-        "两个内置产物必须是各自编译的 wasm"
-    );
+    for (index, plugin) in builtin::BUILTINS.iter().enumerate() {
+        for other in &builtin::BUILTINS[index + 1..] {
+            assert_ne!(
+                plugin.wasm, other.wasm,
+                "内置产物 {} 与 {} 必须是各自编译的 wasm",
+                plugin.id, other.id
+            );
+        }
+    }
 
     // builtin:claude-code 落位的是 Claude Code 自己的 manifest 与 wasm。
     let dir = maestro_paths.plugin_dir(builtin::BUILTIN_CLAUDE_CODE_ID);

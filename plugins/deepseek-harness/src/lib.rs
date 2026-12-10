@@ -14,7 +14,7 @@
 use std::fs;
 use std::path::Path;
 
-use maestro_plugin_sdk::{Guest, Provider, export, get_config, log, write_atomic};
+use maestro_plugin_sdk::{Guest, Level, Provider, export, get_config, log, write_atomic};
 use serde::Deserialize;
 
 mod env;
@@ -40,14 +40,35 @@ impl Guest for DeepSeekHarnessPlugin {
         // 目标 profile：表单指定，缺省 `web`。
         let profile = read_profile()?;
         let profile_dir = format!("{PROFILES_DIR}/{profile}");
-        // profile 目录必须已经存在：插件不创建它，免得在 ~/.dsh/profiles/ 下
-        // 留下半成品目录（dsh 自己管 profile 的创建）。
-        if !Path::new(&profile_dir).is_dir() {
-            return Err(format!(
-                "dsh profile「{profile}」不存在：{PROFILES_DIR}/ 下没有这个目录；\
-                 可用的 profile：{}",
-                available_profiles()
-            ));
+        // profile 目录缺失分两种情形：
+        //
+        // - `profiles/` 根目录都不存在：dsh 从未初始化过。创建目标 profile 目录
+        //   并照常写入——dsh 之后初始化该 profile 时，`initProfile` 只补缺的文件，
+        //   不会覆盖已有的 `cordis.patch.yml`，投影因此被沿用。这样没装 dsh 的
+        //   用户不会在每轮投影里看到一条恒定的「失败」。
+        // - `profiles/` 存在但目标 profile 不存在：dsh 已初始化，多半是表单把名字
+        //   写错了。报错并列出可用 profile，不替用户凭空造一个 profile。
+        match fs::metadata(PROFILES_DIR) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(&profile_dir)
+                    .map_err(|e| format!("创建 {profile_dir} 失败\n原因：{e}"))?;
+                log(
+                    Level::Info,
+                    &format!("dsh not initialized: created {profile_dir} and wrote the projection"),
+                );
+            }
+            Err(e) => return Err(format!("读取 {PROFILES_DIR}/ 失败\n原因：{e}")),
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(format!("{PROFILES_DIR}/ 不是目录"));
+            }
+            Ok(_) if !Path::new(&profile_dir).is_dir() => {
+                return Err(format!(
+                    "dsh profile「{profile}」不存在：{PROFILES_DIR}/ 下没有这个目录；\
+                     可用的 profile：{}",
+                    available_profiles()
+                ));
+            }
+            Ok(_) => {}
         }
 
         // 计划：选端点、拼条目、派生凭据变量名。变量名撞车在这里判掉——
@@ -66,10 +87,22 @@ impl Guest for DeepSeekHarnessPlugin {
         let env_content = env::render(existing.as_deref(), &plan.credentials)?;
         let patch_content = patch_file.render(&plan.entries)?;
 
-        // 再按顺序落盘：先 .env，再 patch。.env 写失败即整体失败、不落 patch，
-        // 免得 patch 里出现「引用了不存在变量」的中间态。
+        // 再按顺序落盘：先 .env，再 patch。两个文件无法真原子化，取舍是：
+        // - .env 写失败：整体失败，patch 一个字节都不碰；
+        // - patch 写失败：把 .env 回滚成旧内容（原本不存在就删掉），不留下
+        //   「新 .env + 旧 patch」的中间态；回滚本身也失败时把两段原因一起上报。
         write_atomic("", ENV_FILE, env_content.as_bytes())?;
-        write_atomic(&profile_dir, PATCH_FILE, patch_content.as_bytes())?;
+        if let Err(error) = write_atomic(&profile_dir, PATCH_FILE, patch_content.as_bytes()) {
+            let restore = match &existing {
+                Some(text) => write_atomic("", ENV_FILE, text.as_bytes()),
+                None => fs::remove_file(ENV_FILE)
+                    .map_err(|e| format!("删除 {ENV_FILE} 失败\n原因：{e}")),
+            };
+            return Err(match restore {
+                Ok(()) => error,
+                Err(rollback) => format!("{error}\n回滚 {ENV_FILE} 也失败：{rollback}"),
+            });
+        }
 
         // 报告顺序即「主文件在前」：patch 是人会去翻、会贴出来的那份，
         // 界面「打开文件」打开的是第一个。
