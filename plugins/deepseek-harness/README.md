@@ -100,7 +100,7 @@ API Key 写进 `~/.dsh/.env` 的 `MAESTRO_<SLUG>` 变量（slug 转大写、`-` 
 
 `llm-pi-ai` 条目不存在时插入完整条目，并写 `name: "@deepseek-ai/dsh-llm-pi-ai"`——dsh 按 id 定位插件，`name` 与实际包名不符时会 warn 并跳过该条目。条目已存在时**保留它原有的 `name`**。
 
-写入用 tmp + rename 原子替换；patch 落盘失败时 `.env` 会回滚成旧内容（原本不存在就删掉），不留「新 `.env` + 旧 patch」的中间态。
+写入用 tmp + rename 原子替换；patch 落盘失败时 `.env` 会回滚成旧内容（原本不存在就删掉），不留「新 `.env` + 旧 patch」的中间态。回滚本身也失败、或进程在两次写盘之间中断时，仍可能留下新 `.env` + 旧 patch：这种情况下请人工检查两个文件。
 
 ## 失败语义
 
@@ -122,7 +122,7 @@ API Key 写进 `~/.dsh/.env` 的 `MAESTRO_<SLUG>` 变量（slug 转大写、`-` 
 
 ## 其它约定
 
-- **一次只覆盖一个 profile**：插件表单里的 `profile` 字段决定写 `~/.dsh/profiles/<profile>/cordis.patch.yml`，默认 `web`。名字只允许字母、数字、`.`、`-`、`_`，首字符须为字母或数字，且不含 `..`。
+- **一次只覆盖一个 profile**：插件表单里的 `profile` 字段决定写 `~/.dsh/profiles/<profile>/cordis.patch.yml`，默认 `web`。名字只允许字母、数字、`.`、`-`、`_`，首字符须为字母或数字，不含 `..`，且不能是 `node_modules`（dsh 的保留目录）。
 - **`$DSH_HOME` 重定向不被发现**：manifest 静态声明 `$HOME/.dsh`。dsh 自己支持用 `DSH_HOME` 改 home，本插件不跟随——用户改了 `DSH_HOME`，投影仍落在 `~/.dsh`。
 - **禁用本插件不会清除已投影的条目**：禁用后宿主不调用插件，dsh 侧留着上次的投影。要清空，先把可用 Provider 减到零再投影一次，或手工删除。
 - 组件**不得**把凭证（API Key、header 值）写进 `logger` 的消息——见 [crates/maestro-plugin-sdk/README.md](../../crates/maestro-plugin-sdk/README.md)。

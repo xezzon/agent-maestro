@@ -11,8 +11,8 @@
         "type": "string",
         "title": "Profile",
         "default": "web",
-        "description": "写入哪个 dsh profile（默认 web）。对应 ~/.dsh/profiles/<profile>/cordis.patch.yml；profile 目录不存在时本次投影失败，插件不会创建它。名字只允许字母、数字、`.`、`-`、`_`，且不含 `..`。",
-        "pattern": "^(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9._-]*$"
+        "description": "写入哪个 dsh profile（默认 web）。对应 ~/.dsh/profiles/<profile>/cordis.patch.yml；`~/.dsh/profiles/` 未初始化时插件会创建该 profile 目录，已初始化但目标目录不存在时本次投影失败。名字只允许字母、数字、`.`、`-`、`_`，不含 `..`，且不能是 `node_modules`。",
+        "pattern": "^(?!node_modules$)(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9._-]*$"
       }
     }
   }

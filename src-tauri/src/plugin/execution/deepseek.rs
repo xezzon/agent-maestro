@@ -624,6 +624,34 @@ fn fails_when_the_profile_name_in_the_form_is_invalid() {
     }
 }
 
+/// `node_modules` 是 dsh 在 `profiles/` 下的模块拦截层，不能当 profile：
+/// 表单填它会明确报错，且不创建目录。
+#[test]
+fn rejects_the_reserved_node_modules_profile() {
+    let home = tempfile::tempdir().unwrap();
+    let providers = BTreeMap::from([provider(
+        "gateway",
+        openai_provider("https://api.example.com/v1"),
+    )]);
+
+    let err = project(
+        home.path(),
+        &providers,
+        Some(r#"{"profile":"node_modules"}"#),
+    )
+    .unwrap_err();
+
+    assert!(err.contains("保留目录"), "{err}");
+    assert!(
+        !home.path().join(".dsh").join("profiles").exists(),
+        "保留名不创建目录"
+    );
+    assert!(
+        !home.path().join(".dsh").join(".env").exists(),
+        "失败时不碰任何文件"
+    );
+}
+
 /// `llm-pi-ai` 条目的结构不符预期即失败，文件不被覆盖。
 ///
 /// `config` 不是映射时，插件不重建它——那会静默改写用户写坏的内容。
@@ -805,6 +833,34 @@ fn creates_the_profile_dir_when_the_dsh_home_is_not_initialized() {
     );
 }
 
+/// 未初始化时所有校验与渲染先做完、最后才建目录：校验失败不留下空目录，
+/// 否则下一次投影会把「存在但没有 profile 的 profiles/」误判成已初始化。
+#[test]
+fn leaves_no_profile_dir_when_an_uninitialized_projection_fails() {
+    // 不建 `~/.dsh/profiles/`。
+    let home = tempfile::tempdir().unwrap();
+    let mut hyphen = openai_provider("https://api.example.com/v1");
+    hyphen.api_key = SecretText::Plaintext("sk-a".to_owned());
+    let mut underscore = openai_provider("https://other.example.com/v1");
+    underscore.api_key = SecretText::Plaintext("sk-b".to_owned());
+    let providers = BTreeMap::from([
+        provider("my-gateway", hyphen),
+        provider("my_gateway", underscore),
+    ]);
+
+    let err = project(home.path(), &providers, None).unwrap_err();
+
+    assert!(err.contains("maestro-my-gateway"), "{err}");
+    assert!(
+        !home.path().join(".dsh").join("profiles").exists(),
+        "失败不留空目录"
+    );
+    assert!(
+        !home.path().join(".dsh").join(".env").exists(),
+        "失败不碰任何文件"
+    );
+}
+
 /// patch 落盘失败时把 `.env` 回滚成旧内容：不留「新 .env + 旧 patch」的
 /// 中间态（旧 patch 可能正引用刚被删掉的变量）。
 #[cfg(unix)]
@@ -835,6 +891,35 @@ fn rolls_back_the_env_file_when_the_patch_write_fails() {
     assert_eq!(env_text(home.path()), old_env, "patch 失败后 .env 回滚");
 }
 
+/// patch 落盘失败且 `.env` 原本不存在：回滚要把刚写出的 `.env` 删掉。
+#[cfg(unix)]
+#[test]
+fn removes_the_env_file_when_the_patch_write_fails_and_env_did_not_exist() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = dsh_home();
+    let profile_dir = patch_path(home.path()).parent().unwrap().to_path_buf();
+    fs::set_permissions(&profile_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    // 以 root 跑测试时只读目录拦不住写入，回滚分支无法触发：还原后跳过。
+    if fs::write(profile_dir.join(".probe"), b"").is_ok() {
+        let _ = fs::remove_file(profile_dir.join(".probe"));
+        fs::set_permissions(&profile_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+
+    let mut gateway = openai_provider("https://api.example.com/v1");
+    gateway.api_key = SecretText::Plaintext("sk-new".to_owned());
+    let providers = BTreeMap::from([provider("gateway", gateway)]);
+    let err = project(home.path(), &providers, None).unwrap_err();
+
+    fs::set_permissions(&profile_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(err.contains("cordis.patch.yml"), "{err}");
+    assert!(
+        !env_path(home.path()).exists(),
+        "原本没有 .env：回滚要删掉刚写出的文件"
+    );
+}
+
 /// 引号值可以跨物理行：续行里出现 `MAESTRO_` 也只属于值本身，不能被当成
 /// 受管声明删掉。反过来，受管声明自己的多行值要整条删干净。
 #[test]
@@ -863,6 +948,97 @@ fn keeps_multiline_quoted_values_and_removes_managed_declarations_whole() {
     );
     assert!(env.contains("BAR=baz"), "{env:?}");
     assert!(env.contains("MAESTRO_GATEWAY='sk-new'"), "{env:?}");
+}
+
+/// 受管行的引号到文件末尾都没闭合：Node 只把这一物理行当作值，后续行仍是
+/// 独立声明。插件只能删掉这条受管行，不能把文件剩余内容当成它的值一起删掉。
+#[test]
+fn keeps_the_user_lines_after_an_unterminated_managed_quote() {
+    let home = dsh_home();
+    fs::write(
+        env_path(home.path()),
+        "MAESTRO_OLD=\"unterminated\nFOO=bar\nBAZ=qux\n",
+    )
+    .unwrap();
+    let providers = BTreeMap::from([provider(
+        "gateway",
+        openai_provider("https://api.example.com/v1"),
+    )]);
+
+    project(home.path(), &providers, None).unwrap();
+
+    let env = env_text(home.path());
+    assert!(!env.contains("MAESTRO_OLD"), "受管行删除：{env:?}");
+    assert!(env.contains("FOO=bar"), "后续用户行保留：{env:?}");
+    assert!(env.contains("BAZ=qux"), "后续用户行保留：{env:?}");
+}
+
+/// 受管值以 `\"` 结尾：Node 找的是「第一个同样的引号」，反斜杠不转义它，
+/// 声明只占这一行。
+#[test]
+fn keeps_the_user_lines_after_a_managed_value_ending_with_a_backslash_quote() {
+    let home = dsh_home();
+    fs::write(
+        env_path(home.path()),
+        "MAESTRO_OLD=\"a\\\"\nFOO=bar\nBAZ=qux\n",
+    )
+    .unwrap();
+    let providers = BTreeMap::from([provider(
+        "gateway",
+        openai_provider("https://api.example.com/v1"),
+    )]);
+
+    project(home.path(), &providers, None).unwrap();
+
+    let env = env_text(home.path());
+    assert!(!env.contains("MAESTRO_OLD"), "受管行删除：{env:?}");
+    assert!(env.contains("FOO=bar"), "后续用户行保留：{env:?}");
+    assert!(env.contains("BAZ=qux"), "后续用户行保留：{env:?}");
+}
+
+/// 无关声明的值以未闭合引号结尾时，后续的受管行仍要删掉：否则已删除 Provider
+/// 的凭据会残留在别人的值里。
+#[test]
+fn removes_a_managed_declaration_after_an_unterminated_unmanaged_value() {
+    let home = dsh_home();
+    fs::write(
+        env_path(home.path()),
+        "FOO=\"unterminated\nMAESTRO_OLD='old'\nBAR=baz\n",
+    )
+    .unwrap();
+    let providers = BTreeMap::from([provider(
+        "gateway",
+        openai_provider("https://api.example.com/v1"),
+    )]);
+
+    project(home.path(), &providers, None).unwrap();
+
+    let env = env_text(home.path());
+    assert!(env.contains("FOO=\"unterminated"), "用户的值保留：{env:?}");
+    assert!(!env.contains("MAESTRO_OLD"), "受管声明照常删除：{env:?}");
+    assert!(env.contains("BAR=baz"), "{env:?}");
+}
+
+/// 没有赋值的裸 `MAESTRO_NOTE` 不是声明（Node 直接跳过这一行），不能删。
+#[test]
+fn keeps_bare_managed_prefix_lines_without_an_assignment() {
+    let home = dsh_home();
+    fs::write(
+        env_path(home.path()),
+        "MAESTRO_NOTE\nMAESTRO_OLD='old'\nFOO=bar\n",
+    )
+    .unwrap();
+    let providers = BTreeMap::from([provider(
+        "gateway",
+        openai_provider("https://api.example.com/v1"),
+    )]);
+
+    project(home.path(), &providers, None).unwrap();
+
+    let env = env_text(home.path());
+    assert!(env.contains("MAESTRO_NOTE"), "裸行保留：{env:?}");
+    assert!(!env.contains("MAESTRO_OLD"), "受管声明删除：{env:?}");
+    assert!(env.contains("FOO=bar"), "{env:?}");
 }
 
 /// 其余行的行尾逐字保留：CRLF 不会被归一成 LF。
@@ -987,6 +1163,89 @@ fn edits_the_entry_that_owns_the_effective_config() {
         1,
         "生效 config 只有一份：{patch}"
     );
+}
+
+/// `id` 带引号写与裸写等价：不能因此追加第二条 `llm-pi-ai` 条目，那会把用户
+/// 同一份 config 里的其它键整段顶掉。
+#[test]
+fn edits_an_entry_whose_id_is_quoted() {
+    let home = dsh_home();
+    fs::write(
+        patch_path(home.path()),
+        "- id: \"llm-pi-ai\"\n  name: '@deepseek-ai/dsh-llm-pi-ai'\n  config:\n    retryPolicy:\n      mode: normal\n    providers:\n      openai:\n        apiKeyEnv: OPENAI_API_KEY\n",
+    )
+    .unwrap();
+    let providers = BTreeMap::from([provider(
+        "gateway",
+        openai_provider("https://api.example.com/v1"),
+    )]);
+
+    project(home.path(), &providers, None).unwrap();
+
+    let patch = patch_text(home.path());
+    assert_eq!(
+        patch.matches("  config:").count(),
+        1,
+        "不追加第二条条目：{patch}"
+    );
+    assert!(patch.contains("retryPolicy:"), "用户 config 保留：{patch}");
+    assert!(patch.contains("openai:"), "用户 provider 保留：{patch}");
+    assert!(patch.contains("maestro-gateway:"), "{patch}");
+}
+
+/// `providers` 的受管键带引号写法时也要清理：前缀按解码后的值判断。
+#[test]
+fn removes_quoted_managed_route_keys() {
+    let home = dsh_home();
+    fs::write(
+        patch_path(home.path()),
+        "- id: llm-pi-ai\n  name: '@deepseek-ai/dsh-llm-pi-ai'\n  config:\n    providers:\n      \"maestro-old\":\n        apiKeyEnv: MAESTRO_OLD\n      openai:\n        apiKeyEnv: OPENAI_API_KEY\n",
+    )
+    .unwrap();
+    let providers = BTreeMap::from([provider(
+        "gateway",
+        openai_provider("https://api.example.com/v1"),
+    )]);
+
+    project(home.path(), &providers, None).unwrap();
+
+    let patch = patch_text(home.path());
+    assert!(
+        !patch.contains("maestro-old"),
+        "带引号的受管键删除：{patch}"
+    );
+    assert!(!patch.contains("MAESTRO_OLD"), "{patch}");
+    assert!(patch.contains("openai:"), "用户的 provider 保留：{patch}");
+    assert!(patch.contains("maestro-gateway:"), "{patch}");
+}
+
+/// 同 id 但 `name` 不符的条目会被 dsh warn 跳过，生效 config 仍属于前一条：
+/// 投影改前一条，不写进被跳过的条目。
+#[test]
+fn ignores_same_id_entries_whose_name_does_not_match() {
+    let home = dsh_home();
+    fs::write(
+        patch_path(home.path()),
+        "- id: llm-pi-ai\n  name: '@deepseek-ai/dsh-llm-pi-ai'\n  config:\n    retryPolicy:\n      mode: normal\n    providers:\n      openai:\n        apiKeyEnv: OPENAI_API_KEY\n- id: llm-pi-ai\n  name: 'some-other-plugin'\n  config:\n    providers:\n      other:\n        apiKeyEnv: OTHER_KEY\n",
+    )
+    .unwrap();
+    let providers = BTreeMap::from([provider(
+        "gateway",
+        openai_provider("https://api.example.com/v1"),
+    )]);
+
+    project(home.path(), &providers, None).unwrap();
+
+    let patch = patch_text(home.path());
+    assert!(patch.contains("retryPolicy:"), "生效条目保留：{patch}");
+    assert!(
+        patch.contains("openai:"),
+        "生效条目的 provider 保留：{patch}"
+    );
+    assert!(patch.contains("other:"), "被跳过的条目不动：{patch}");
+    let gateway = patch.find("maestro-gateway:").unwrap();
+    let skipped = patch.find("some-other-plugin").unwrap();
+    assert!(gateway < skipped, "新条目写进 name 正确的生效条目：{patch}");
 }
 
 /// 没有任何条目带 config 时，把 config 补到最后一条同 id 条目上。

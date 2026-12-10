@@ -24,6 +24,9 @@ mod plan;
 /// 默认 profile：插件表单留空时用它。
 const DEFAULT_PROFILE: &str = "web";
 
+/// dsh 的保留目录名：`profiles/node_modules` 是模块拦截层，不能当 profile。
+const RESERVED_PROFILE: &str = "node_modules";
+
 /// profile 目录（相对 config_dir）。
 const PROFILES_DIR: &str = "profiles";
 
@@ -42,21 +45,14 @@ impl Guest for DeepSeekHarnessPlugin {
         let profile_dir = format!("{PROFILES_DIR}/{profile}");
         // profile 目录缺失分两种情形：
         //
-        // - `profiles/` 根目录都不存在：dsh 从未初始化过。创建目标 profile 目录
-        //   并照常写入——dsh 之后初始化该 profile 时，`initProfile` 只补缺的文件，
-        //   不会覆盖已有的 `cordis.patch.yml`，投影因此被沿用。这样没装 dsh 的
-        //   用户不会在每轮投影里看到一条恒定的「失败」。
+        // - `profiles/` 根目录都不存在：dsh 从未初始化过。先记下这一点，等所有
+        //   校验与渲染都通过、即将写盘时才创建目标 profile 目录——`initProfile`
+        //   只补缺的文件，不会覆盖已有的 `cordis.patch.yml`，投影因此会被沿用；
+        //   没装 dsh 的用户也不会在每轮投影里看到一条恒定的「失败」。
         // - `profiles/` 存在但目标 profile 不存在：dsh 已初始化，多半是表单把名字
         //   写错了。报错并列出可用 profile，不替用户凭空造一个 profile。
-        match fs::metadata(PROFILES_DIR) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir_all(&profile_dir)
-                    .map_err(|e| format!("创建 {profile_dir} 失败\n原因：{e}"))?;
-                log(
-                    Level::Info,
-                    &format!("dsh not initialized: created {profile_dir} and wrote the projection"),
-                );
-            }
+        let not_initialized = match fs::metadata(PROFILES_DIR) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
             Err(e) => return Err(format!("读取 {PROFILES_DIR}/ 失败\n原因：{e}")),
             Ok(metadata) if !metadata.is_dir() => {
                 return Err(format!("{PROFILES_DIR}/ 不是目录"));
@@ -68,8 +64,8 @@ impl Guest for DeepSeekHarnessPlugin {
                     available_profiles()
                 ));
             }
-            Ok(_) => {}
-        }
+            Ok(_) => false,
+        };
 
         // 计划：选端点、拼条目、派生凭据变量名。变量名撞车在这里判掉——
         // 它是整体性问题，一个文件都不该碰。
@@ -87,21 +83,46 @@ impl Guest for DeepSeekHarnessPlugin {
         let env_content = env::render(existing.as_deref(), &plan.credentials)?;
         let patch_content = patch_file.render(&plan.entries)?;
 
+        // 校验都过了才创建目录：先前的失败不该在 ~/.dsh/profiles/ 下留下空目录，
+        // 那会让下一次投影从「未初始化」误判成「已初始化」。
+        if not_initialized {
+            fs::create_dir_all(&profile_dir).map_err(|e| {
+                remove_created_dirs(&profile_dir);
+                format!("创建 {profile_dir} 失败\n原因：{e}")
+            })?;
+        }
+
         // 再按顺序落盘：先 .env，再 patch。两个文件无法真原子化，取舍是：
         // - .env 写失败：整体失败，patch 一个字节都不碰；
         // - patch 写失败：把 .env 回滚成旧内容（原本不存在就删掉），不留下
         //   「新 .env + 旧 patch」的中间态；回滚本身也失败时把两段原因一起上报。
-        write_atomic("", ENV_FILE, env_content.as_bytes())?;
+        if let Err(error) = write_atomic("", ENV_FILE, env_content.as_bytes()) {
+            if not_initialized {
+                remove_created_dirs(&profile_dir);
+            }
+            return Err(error);
+        }
         if let Err(error) = write_atomic(&profile_dir, PATCH_FILE, patch_content.as_bytes()) {
             let restore = match &existing {
                 Some(text) => write_atomic("", ENV_FILE, text.as_bytes()),
                 None => fs::remove_file(ENV_FILE)
                     .map_err(|e| format!("删除 {ENV_FILE} 失败\n原因：{e}")),
             };
+            if not_initialized {
+                remove_created_dirs(&profile_dir);
+            }
             return Err(match restore {
                 Ok(()) => error,
                 Err(rollback) => format!("{error}\n回滚 {ENV_FILE} 也失败：{rollback}"),
             });
+        }
+
+        // 日志在两次写盘成功之后才宣称「写了投影」。
+        if not_initialized {
+            log(
+                Level::Info,
+                &format!("dsh not initialized: created {profile_dir} and wrote the projection"),
+            );
         }
 
         // 报告顺序即「主文件在前」：patch 是人会去翻、会贴出来的那份，
@@ -136,6 +157,11 @@ fn read_profile() -> Result<String, String> {
     if profile.is_empty() {
         return Ok(DEFAULT_PROFILE.to_owned());
     }
+    if profile == RESERVED_PROFILE {
+        return Err(format!(
+            "插件表单指定的 profile「{profile}」是 dsh 的保留目录（模块拦截层），不能用作 profile"
+        ));
+    }
     if !is_valid_profile(&profile) {
         return Err(format!(
             "插件表单指定的 profile「{profile}」不是合法名字：\
@@ -146,8 +172,11 @@ fn read_profile() -> Result<String, String> {
 }
 
 /// profile 名是否合法：首字符是字母或数字，其余是字母、数字、`.`、`-`、`_`，
-/// 且不含 `..`（路径穿越）。
+/// 不含 `..`（路径穿越），且不是 dsh 的保留目录名。
 fn is_valid_profile(name: &str) -> bool {
+    if name == RESERVED_PROFILE {
+        return false;
+    }
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -171,12 +200,21 @@ fn available_profiles() -> String {
         .filter_map(|entry| entry.ok())
         .filter(|entry| entry.path().is_dir())
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name != RESERVED_PROFILE)
         .collect();
     names.sort();
     if names.is_empty() {
         return format!("（{PROFILES_DIR}/ 下没有 profile 目录）");
     }
     names.join("、")
+}
+
+/// 未初始化时本次创建的空目录（`profiles/<profile>/`，必要时还有 `profiles/`）：
+/// 写盘失败就把空目录删掉，别让 `profiles/` 从「不存在」变成「存在但里面没有
+/// profile」——下一次投影会因此误判成 dsh 已初始化。只删空目录，非空即保留。
+fn remove_created_dirs(profile_dir: &str) {
+    let _ = fs::remove_dir(profile_dir);
+    let _ = fs::remove_dir(PROFILES_DIR);
 }
 
 /// 读一个可选文件：不存在即 `None`，其它错误如实报错。

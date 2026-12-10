@@ -142,6 +142,9 @@ impl PatchFile {
 /// 取**最后一个带 `config` 键**的同 id 条目：后一条不带 config 时前一条的
 /// config 仍然生效，往后面那条写 config 会把前一条整段顶掉。没有条目带
 /// config 时退回最后一条同 id 条目。
+///
+/// `id` 与 `name` 都按解码后的值比较：带引号写法的 `"llm-pi-ai"` 与裸写等价。
+/// `name` 存在但不等于本插件包名的条目会被 dsh warn 跳过，不算生效条目。
 fn effective_entry(sequence: &Sequence) -> Option<usize> {
     let mut last = None;
     let mut last_with_config = None;
@@ -151,8 +154,14 @@ fn effective_entry(sequence: &Sequence) -> Option<usize> {
         };
         let id = mapping
             .get("id")
-            .and_then(|id| id.as_scalar().map(|scalar| scalar.value()));
+            .and_then(|id| id.as_scalar().map(|scalar| scalar.as_string()));
         if id.as_deref() != Some(PLUGIN_ID) {
+            continue;
+        }
+        let name = mapping
+            .get("name")
+            .and_then(|name| name.as_scalar().map(|scalar| scalar.as_string()));
+        if name.is_some_and(|name| name != PLUGIN_NAME) {
             continue;
         }
         last = Some(index);
@@ -217,7 +226,7 @@ fn edit_entry(entry: &Mapping, entries: &[ProviderEntry]) -> Result<(), String> 
                 .keys()
                 .filter(|key| {
                     key.as_scalar()
-                        .is_some_and(|scalar| scalar.value().starts_with(ROUTE_PREFIX))
+                        .is_some_and(|scalar| scalar.as_string().starts_with(ROUTE_PREFIX))
                 })
                 .collect();
             for key in managed {
