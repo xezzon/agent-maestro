@@ -1,4 +1,6 @@
 mod config;
+#[cfg(test)]
+mod deepseek;
 mod logger;
 mod provider;
 mod bindings {
@@ -179,17 +181,30 @@ mod testutil {
     use crate::plugin::{PlacedPlugin, testutil};
 
     /// 已装载的插件：走真实装载路径（`PlacedPlugin::load` 解析 `config_dir`）。
-    /// manifest 声明 `$HOME/.pi`，平台基准目录全部指向传入的临时目录，解析结果
-    /// 随插件一并返回——断言对着它写，路径不必硬编码两次。装载接收 [`Paths`]
-    /// 值、不读进程级全局（#141 I-4）。
-    pub(crate) fn loaded_plugin(root: &Path, wasm: &[u8]) -> (LoadedPlugin, PathBuf) {
+    /// manifest 声明的 `config_dir` 由调用方给（平台基准目录全部指向传入的
+    /// 临时目录），解析结果随插件一并返回——断言对着它写，路径不必硬编码
+    /// 两次。装载接收 [`Paths`] 值、不读进程级全局（#141 I-4）。
+    ///
+    /// id 与 config_dir 都可传：不同内置插件的写入面不同（pi 是 `$HOME/.pi`、
+    /// DeepSeek Harness 是 `$HOME/.dsh`），断言要对着各自的目录写。
+    pub(crate) fn loaded_plugin(
+        root: &Path,
+        id: &str,
+        config_dir: &str,
+        wasm: &[u8],
+    ) -> (LoadedPlugin, PathBuf) {
         let paths = Paths::from_root(root);
-        let manifest = testutil::manifest_json("pi", "$HOME/.pi", "plugin.wasm");
+        let manifest = testutil::manifest_json(id, config_dir, "plugin.wasm");
         let loaded = PlacedPlugin::new(&root.join("placed"), manifest, wasm)
             .load(&paths)
             .unwrap();
         let config_dir = loaded.meta.config_dir.clone();
         (loaded, config_dir)
+    }
+
+    /// 内置 pi 插件：写面恒为 `$HOME/.pi`。
+    pub(crate) fn loaded_pi_plugin(root: &Path, wasm: &[u8]) -> (LoadedPlugin, PathBuf) {
+        loaded_plugin(root, "pi", "$HOME/.pi", wasm)
     }
 }
 
@@ -197,14 +212,14 @@ mod testutil {
 mod tests {
     use std::fs;
 
-    use super::{testutil::loaded_plugin, validate_component};
+    use super::{testutil::loaded_pi_plugin, validate_component};
     use crate::plugin::{build_engine, builtin};
 
     #[test]
     fn instantiate_rejects_bytes_that_are_not_a_component() {
         let root = tempfile::tempdir().unwrap();
 
-        let (plugin, _) = loaded_plugin(root.path(), b"not a wasm component");
+        let (plugin, _) = loaded_pi_plugin(root.path(), b"not a wasm component");
         let Err(err) = plugin.instantiate_component(&build_engine(), None) else {
             panic!("非组件字节不应通过实例化校验");
         };
@@ -216,7 +231,7 @@ mod tests {
     fn validate_rejects_bytes_that_are_not_a_component() {
         let root = tempfile::tempdir().unwrap();
 
-        let (plugin, _) = loaded_plugin(root.path(), b"not a wasm component");
+        let (plugin, _) = loaded_pi_plugin(root.path(), b"not a wasm component");
         let Err(err) = validate_component(&build_engine(), &plugin.wasm, "pi") else {
             panic!("非组件字节不应通过 validate");
         };
@@ -228,7 +243,7 @@ mod tests {
     fn validate_accepts_a_valid_component() {
         let root = tempfile::tempdir().unwrap();
 
-        let (plugin, _) = loaded_plugin(root.path(), builtin::PI_WASM);
+        let (plugin, _) = loaded_pi_plugin(root.path(), builtin::PI_WASM);
         validate_component(&build_engine(), &plugin.wasm, "pi").expect("内置 pi 应通过 validate");
     }
 
@@ -238,7 +253,7 @@ mod tests {
     fn validate_does_not_touch_the_real_config_dir() {
         let root = tempfile::tempdir().unwrap();
         // 标记文件落在装载解析出的 config_dir 内：正是投影时预开放为组件 `/` 的目录。
-        let (plugin, config_dir) = loaded_plugin(root.path(), builtin::PI_WASM);
+        let (plugin, config_dir) = loaded_pi_plugin(root.path(), builtin::PI_WASM);
         let marker = config_dir.join("marker.txt");
         let original = "original-content";
         fs::write(&marker, original).unwrap();
@@ -257,7 +272,7 @@ mod tests {
     #[test]
     fn instantiate_component_places_the_form_into_host_state_before_instantiation() {
         let root = tempfile::tempdir().unwrap();
-        let (plugin, _) = loaded_plugin(root.path(), builtin::PI_WASM);
+        let (plugin, _) = loaded_pi_plugin(root.path(), builtin::PI_WASM);
 
         let instantiated = plugin
             .instantiate_component(&build_engine(), Some(r#"{"model":"kimi"}"#.to_owned()))
@@ -273,7 +288,7 @@ mod tests {
     #[test]
     fn wasm_call_is_interrupted_when_fuel_exhausted() {
         let root = tempfile::tempdir().unwrap();
-        let (plugin, _) = loaded_plugin(root.path(), builtin::PI_WASM);
+        let (plugin, _) = loaded_pi_plugin(root.path(), builtin::PI_WASM);
         let mut plugin = plugin.instantiate_component(&build_engine(), None).unwrap();
 
         // 预算归零：第一条 guest 指令即触发 fuel 耗尽中断，调用转错误路径。

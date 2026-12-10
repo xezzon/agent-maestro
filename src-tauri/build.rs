@@ -51,6 +51,11 @@ const BUILTIN_PLUGINS: &[BuiltinPluginBuild] = &[
         artifact: "maestro_plugin_claude_code.wasm",
         out_name: "claude-code-plugin.wasm",
     },
+    BuiltinPluginBuild {
+        crate_dir: "../plugins/deepseek-harness",
+        artifact: "maestro_plugin_deepseek_harness.wasm",
+        out_name: "deepseek-harness-plugin.wasm",
+    },
 ];
 
 /// 内置插件共用的监视路径：插件都依赖 SDK crate（issue #41），SDK 源码或合同

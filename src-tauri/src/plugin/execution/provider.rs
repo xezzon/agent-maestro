@@ -137,7 +137,7 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::plugin::execution::testutil::loaded_plugin;
+    use crate::plugin::execution::testutil::loaded_pi_plugin;
     use crate::plugin::{build_engine, builtin};
     use crate::{
         provider::{Endpoints, ModelLimit},
@@ -392,7 +392,7 @@ mod tests {
         providers: &BTreeMap<String, Provider>,
         secrets: &ResolvedSecrets,
     ) -> serde_json::Value {
-        let (plugin, config_dir) = loaded_plugin(root, builtin::PI_WASM);
+        let (plugin, config_dir) = loaded_pi_plugin(root, builtin::PI_WASM);
         let mut plugin = plugin.instantiate_component(&build_engine(), None).unwrap();
 
         let (files, _) = plugin.write_provider(providers, secrets).unwrap();

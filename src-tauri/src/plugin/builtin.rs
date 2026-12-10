@@ -13,6 +13,7 @@ pub(crate) const SOURCE_PREFIX: &str = "builtin:";
 /// 常量与清单表里各写一次，改一处漏一处就是「找不到插件」。
 pub(crate) const BUILTIN_PI_ID: &str = "pi";
 pub(crate) const BUILTIN_CLAUDE_CODE_ID: &str = "claude-code";
+pub(crate) const BUILTIN_DEEPSEEK_HARNESS_ID: &str = "deepseek-harness";
 
 /// 内置来源的条目身份 `builtin:<id>`。
 pub(crate) fn source_of(id: &str) -> String {
@@ -25,6 +26,10 @@ pub(crate) const CLAUDE_CODE_MANIFEST_JSON: &str =
     include_str!("../../../plugins/claude-code/manifest.json");
 pub(crate) const CLAUDE_CODE_WASM: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/claude-code-plugin.wasm"));
+pub(crate) const DEEPSEEK_HARNESS_MANIFEST_JSON: &str =
+    include_str!("../../../plugins/deepseek-harness/manifest.json");
+pub(crate) const DEEPSEEK_HARNESS_WASM: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/deepseek-harness-plugin.wasm"));
 
 /// 一个内置插件的 id 与内嵌产物。
 pub(crate) struct BuiltinPlugin {
@@ -54,6 +59,11 @@ pub(crate) const BUILTINS: &[BuiltinPlugin] = &[
         id: BUILTIN_CLAUDE_CODE_ID,
         manifest_json: CLAUDE_CODE_MANIFEST_JSON,
         wasm: CLAUDE_CODE_WASM,
+    },
+    BuiltinPlugin {
+        id: BUILTIN_DEEPSEEK_HARNESS_ID,
+        manifest_json: DEEPSEEK_HARNESS_MANIFEST_JSON,
+        wasm: DEEPSEEK_HARNESS_WASM,
     },
 ];
 

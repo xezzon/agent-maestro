@@ -1,0 +1,777 @@
+//! DeepSeek Harness 内置插件的投影测试（执行层接缝）。
+//!
+//! 用**真实编译出的内置 wasm** 在临时 `config_dir`（`$HOME/.dsh`）里跑一次
+//! 投影，然后读回磁盘上的两个文件：`profiles/<profile>/cordis.patch.yml` 与
+//! `.env`。断言只落在外部行为上——文件的最终内容与失败原因。
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::plugin::execution::testutil::loaded_plugin;
+use crate::plugin::{build_engine, builtin};
+use crate::provider::{ModelEntry, ModelLimit, Protocol, Provider};
+use crate::secret::SecretText;
+
+/// 插件 id 与它声明的写入面。
+const PLUGIN_ID: &str = "deepseek-harness";
+const CONFIG_DIR: &str = "$HOME/.dsh";
+
+/// 临时 home：建好 `~/.dsh/profiles/web/`（插件自己不建 profile 目录）。
+fn dsh_home() -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir_all(home.path().join(".dsh").join("profiles").join("web")).unwrap();
+    home
+}
+
+/// 一条 Provider：端点、协议选择、凭证、header 与模型。
+fn provider(slug: &str, provider: Provider) -> (String, Provider) {
+    (slug.to_owned(), provider)
+}
+
+/// 只有一个 openai 端点的 Provider。
+fn openai_provider(url: &str) -> Provider {
+    Provider {
+        enabled: true,
+        base_url: BTreeMap::from([(Protocol::OpenaiCompletions, url.to_owned())]),
+        models: vec![ModelEntry {
+            id: "gpt-4o".to_owned(),
+            ..ModelEntry::default()
+        }],
+        ..Provider::default()
+    }
+}
+
+/// 密钥表：Provider 里的明文即插件收到的真值。
+fn secrets_of(providers: &BTreeMap<String, Provider>) -> crate::plugin::secrets::ResolvedSecrets {
+    let mut secrets = crate::plugin::secrets::ResolvedSecrets::new();
+    for (slug, provider) in providers {
+        let key = match &provider.api_key {
+            SecretText::Plaintext(value) => Some(value.clone()),
+            _ => None,
+        };
+        secrets.insert(slug.clone(), key);
+    }
+    secrets
+}
+
+/// 在临时 home 里跑一次投影：返回写出的文件（相对 config_dir）。
+fn project(
+    home: &Path,
+    providers: &BTreeMap<String, Provider>,
+    form: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let (plugin, _) = loaded_plugin(home, PLUGIN_ID, CONFIG_DIR, builtin::DEEPSEEK_HARNESS_WASM);
+    let mut plugin = plugin
+        .instantiate_component(&build_engine(), form.map(str::to_owned))
+        .unwrap();
+    plugin
+        .write_provider(providers, &secrets_of(providers))
+        .map(|(files, _)| files)
+        .map_err(|e| e.to_string())
+}
+
+/// profile patch 的路径。
+fn patch_path(home: &Path) -> PathBuf {
+    home.join(".dsh")
+        .join("profiles")
+        .join("web")
+        .join("cordis.patch.yml")
+}
+
+/// `.env` 的路径。
+fn env_path(home: &Path) -> PathBuf {
+    home.join(".dsh").join(".env")
+}
+
+/// 读回 profile patch 的内容。
+fn patch_text(home: &Path) -> String {
+    fs::read_to_string(patch_path(home)).unwrap()
+}
+
+/// 读回 `.env` 的内容。
+fn env_text(home: &Path) -> String {
+    fs::read_to_string(env_path(home)).unwrap()
+}
+
+/// openai 与 anthropic 两条路由各投影成一条 provider 条目。
+///
+/// 断言的是文件内容：协议、端点、展示名与模型都在，`.env` 里落着凭据变量。
+#[test]
+fn projects_openai_and_anthropic_routes_into_the_profile_patch() {
+    let home = dsh_home();
+    let providers = BTreeMap::from([
+        provider(
+            "gateway",
+            Provider {
+                api_key: SecretText::Plaintext("sk-openai".to_owned()),
+                base_url: BTreeMap::from([(
+                    Protocol::OpenaiCompletions,
+                    "https://api.example.com/v1".to_owned(),
+                )]),
+                models: vec![ModelEntry {
+                    id: "gpt-4o".to_owned(),
+                    display_name: Some("GPT-4o".to_owned()),
+                    ..ModelEntry::default()
+                }],
+                ..Provider::default()
+            },
+        ),
+        provider(
+            "claude",
+            Provider {
+                api_key: SecretText::Plaintext("sk-anthropic".to_owned()),
+                base_url: BTreeMap::from([(
+                    Protocol::AnthropicMessages,
+                    "https://anthropic.example.com".to_owned(),
+                )]),
+                models: vec![ModelEntry {
+                    id: "claude-sonnet".to_owned(),
+                    ..ModelEntry::default()
+                }],
+                ..Provider::default()
+            },
+        ),
+    ]);
+
+    let files = project(home.path(), &providers, None).unwrap();
+
+    assert_eq!(
+        files,
+        vec![
+            "profiles/web/cordis.patch.yml".to_owned(),
+            ".env".to_owned()
+        ],
+        "两个文件都要写，patch 在前（界面「打开文件」打开它）"
+    );
+    let patch = patch_text(home.path());
+    assert!(patch.contains("id: llm-pi-ai"), "{patch}");
+    assert!(
+        patch.contains("name: '@deepseek-ai/dsh-llm-pi-ai'"),
+        "{patch}"
+    );
+    assert!(patch.contains("maestro-gateway:"), "{patch}");
+    assert!(patch.contains("api: openai-completions"), "{patch}");
+    assert!(
+        patch.contains("baseURL: https://api.example.com/v1"),
+        "{patch}"
+    );
+    assert!(patch.contains("displayName: gateway"), "{patch}");
+    assert!(patch.contains("maestro-claude:"), "{patch}");
+    assert!(patch.contains("api: anthropic-messages"), "{patch}");
+    assert!(
+        patch.contains("baseURL: https://anthropic.example.com"),
+        "{patch}"
+    );
+    assert!(patch.contains("apiKeyEnv: MAESTRO_GATEWAY"), "{patch}");
+    assert!(patch.contains("apiKeyEnv: MAESTRO_CLAUDE"), "{patch}");
+    assert!(patch.contains("- id: gpt-4o"), "{patch}");
+    assert!(patch.contains("name: GPT-4o"), "{patch}");
+
+    let env = env_text(home.path());
+    assert!(env.contains("MAESTRO_GATEWAY='sk-openai'"), "{env}");
+    assert!(env.contains("MAESTRO_CLAUDE='sk-anthropic'"), "{env}");
+}
+
+/// 双端点时只投影一个：默认优先 openai-completions，界面选了 anthropic
+/// 就用 anthropic（ADR 0016 的兜底链）。
+///
+/// 被弃用的端点只记一条应用日志（不进投影报告），日志里没有 URL。
+#[test]
+fn projects_one_endpoint_when_both_are_configured() {
+    let window = crate::logging::capture::capture_window();
+    let home = dsh_home();
+    let mut both = openai_provider("https://api.example.com/v1");
+    both.base_url.insert(
+        Protocol::AnthropicMessages,
+        "https://anthropic.example.com".to_owned(),
+    );
+    let providers = BTreeMap::from([provider("gateway", both)]);
+
+    project(home.path(), &providers, None).unwrap();
+
+    let patch = patch_text(home.path());
+    assert!(patch.contains("api: openai-completions"), "{patch}");
+    assert!(
+        !patch.contains("api: anthropic-messages"),
+        "未被选中的端点不投影：{patch}"
+    );
+    assert!(
+        patch.contains("baseURL: https://api.example.com/v1"),
+        "{patch}"
+    );
+    let logs = window.lines();
+    assert!(
+        logs.iter()
+            .any(|line| line.contains("[plugin deepseek-harness log]")
+                && line.contains("anthropic-messages")),
+        "被弃用的端点记一条日志：{logs:?}"
+    );
+    assert!(
+        !logs
+            .iter()
+            .any(|line| line.contains("https://anthropic.example.com")),
+        "日志里不出现端点 URL：{logs:?}"
+    );
+
+    // 选了 anthropic 就用 anthropic 的端点。
+    let home = dsh_home();
+    let mut chosen = openai_provider("https://api.example.com/v1");
+    chosen.base_url.insert(
+        Protocol::AnthropicMessages,
+        "https://anthropic.example.com".to_owned(),
+    );
+    chosen.selected_protocol = Some(Protocol::AnthropicMessages);
+    let providers = BTreeMap::from([provider("gateway", chosen)]);
+
+    project(home.path(), &providers, None).unwrap();
+
+    let patch = patch_text(home.path());
+    assert!(patch.contains("api: anthropic-messages"), "{patch}");
+    assert!(
+        patch.contains("baseURL: https://anthropic.example.com"),
+        "{patch}"
+    );
+}
+
+/// 模型上限与显示名一并投影；未设置的项省略（交给 dsh 的默认值）。
+///
+/// `limit.max_input` 在 dsh 没有对应字段，不投影。
+#[test]
+fn projects_model_limits_and_omits_the_unset_ones() {
+    let home = dsh_home();
+    let mut gateway = openai_provider("https://api.example.com/v1");
+    gateway.models = vec![
+        ModelEntry {
+            id: "gpt-4o".to_owned(),
+            display_name: Some("GPT-4o".to_owned()),
+            limit: ModelLimit {
+                context_window: Some(128_000),
+                max_input: Some(120_000),
+                max_output: Some(16_384),
+            },
+            ..ModelEntry::default()
+        },
+        ModelEntry {
+            id: "o3".to_owned(),
+            ..ModelEntry::default()
+        },
+    ];
+    let providers = BTreeMap::from([provider("gateway", gateway)]);
+
+    project(home.path(), &providers, None).unwrap();
+
+    let patch = patch_text(home.path());
+    assert!(patch.contains("contextWindow: 128000"), "{patch}");
+    assert!(patch.contains("maxTokens: 16384"), "{patch}");
+    assert!(
+        !patch.contains("maxInput"),
+        "max_input 在 dsh 没有对应字段：{patch}"
+    );
+    assert!(
+        !patch.contains("contextWindow: 0") && !patch.contains("maxTokens: 0"),
+        "未设置即省略：{patch}"
+    );
+    // 第二个模型只有 id：没有 name / contextWindow / maxTokens。
+    let o3 = patch
+        .split("- id: o3")
+        .nth(1)
+        .map(|tail| tail.lines().take(3).collect::<Vec<_>>().join("\n"))
+        .unwrap_or_default();
+    assert!(!o3.contains("name:"), "{o3}");
+    assert!(!o3.contains("contextWindow"), "{o3}");
+    assert!(!o3.contains("maxTokens"), "{o3}");
+}
+
+/// 自定义 header 投影成 provider 级 `headers`；没有 header 时整段省略。
+#[test]
+fn projects_custom_headers_and_omits_the_section_when_there_are_none() {
+    let home = dsh_home();
+    let mut gateway = openai_provider("https://api.example.com/v1");
+    gateway.custom_header = BTreeMap::from([
+        ("X-Alpha".to_owned(), "a".to_owned()),
+        ("X-Zeta".to_owned(), "z".to_owned()),
+    ]);
+    let providers = BTreeMap::from([provider("gateway", gateway)]);
+
+    project(home.path(), &providers, None).unwrap();
+
+    let patch = patch_text(home.path());
+    assert!(patch.contains("headers:"), "{patch}");
+    assert!(patch.contains("X-Alpha: a"), "{patch}");
+    assert!(patch.contains("X-Zeta: z"), "{patch}");
+
+    let home = dsh_home();
+    let providers = BTreeMap::from([provider(
+        "gateway",
+        openai_provider("https://api.example.com/v1"),
+    )]);
+
+    project(home.path(), &providers, None).unwrap();
+
+    let patch = patch_text(home.path());
+    assert!(
+        !patch.contains("headers:"),
+        "没有 header 时整段省略：{patch}"
+    );
+}
+
+/// API Key 为空：不写凭据变量，也不写 `apiKeyEnv`（本地网关没有凭证）。
+#[test]
+fn writes_no_api_key_variable_for_a_provider_without_an_api_key() {
+    let home = dsh_home();
+    let providers = BTreeMap::from([provider(
+        "local",
+        openai_provider("http://localhost:11434/v1"),
+    )]);
+
+    project(home.path(), &providers, None).unwrap();
+
+    let patch = patch_text(home.path());
+    assert!(!patch.contains("apiKeyEnv"), "{patch}");
+    let env = env_text(home.path());
+    assert!(!env.contains("MAESTRO_LOCAL"), "{env}");
+}
+
+/// API Key 里的 `+ / =` 等字符按 `.env` 规则单引号包裹，原样读回。
+#[test]
+fn quotes_the_api_key_so_that_the_env_file_reads_it_back_verbatim() {
+    let home = dsh_home();
+    let mut gateway = openai_provider("https://api.example.com/v1");
+    gateway.api_key = SecretText::Plaintext("sk+a/b=c=d".to_owned());
+    let providers = BTreeMap::from([provider("gateway", gateway)]);
+
+    project(home.path(), &providers, None).unwrap();
+
+    let env = env_text(home.path());
+    assert!(
+        env.contains("MAESTRO_GATEWAY='sk+a/b=c=d'"),
+        "值单引号包裹：{env}"
+    );
+}
+
+/// 模型列表为空的 Provider 被跳过（记一条 warning），其余 Provider 照常投影：
+/// 一条 Provider 配漏了模型不该拖垮整次投影。
+#[test]
+fn skips_a_provider_without_models_and_projects_the_others() {
+    let window = crate::logging::capture::capture_window();
+    let home = dsh_home();
+    let mut empty = openai_provider("https://empty.example.com/v1");
+    empty.models = Vec::new();
+    let providers = BTreeMap::from([
+        provider("empty", empty),
+        provider("gateway", openai_provider("https://api.example.com/v1")),
+    ]);
+
+    let files = project(home.path(), &providers, None).unwrap();
+
+    assert_eq!(files.len(), 2, "投影仍算成功：{files:?}");
+    let patch = patch_text(home.path());
+    assert!(!patch.contains("maestro-empty:"), "{patch}");
+    assert!(patch.contains("maestro-gateway:"), "{patch}");
+    let logs = window.lines();
+    assert!(
+        logs.iter()
+            .any(|line| line.contains("[plugin deepseek-harness log]")
+                && line.contains("empty")
+                && line.contains("WARN")),
+        "被跳过的 Provider 记一条 warning：{logs:?}"
+    );
+}
+
+/// `.env` 是用户文件：只增删 `MAESTRO_` 前缀的行，其余行、注释与顺序原样保留。
+#[test]
+fn merges_the_env_file_and_keeps_the_other_lines() {
+    let home = dsh_home();
+    fs::write(
+        env_path(home.path()),
+        "# my own variables\nFOO=bar\nMAESTRO_STALE='old'\nBAZ=qux\n",
+    )
+    .unwrap();
+    let mut gateway = openai_provider("https://api.example.com/v1");
+    gateway.api_key = SecretText::Plaintext("sk-new".to_owned());
+    let providers = BTreeMap::from([provider("gateway", gateway)]);
+
+    project(home.path(), &providers, None).unwrap();
+
+    let env = env_text(home.path());
+    assert!(env.contains("# my own variables"), "{env}");
+    assert!(env.contains("FOO=bar"), "{env}");
+    assert!(env.contains("BAZ=qux"), "{env}");
+    assert!(env.contains("MAESTRO_GATEWAY='sk-new'"), "{env}");
+    assert!(
+        !env.contains("MAESTRO_STALE"),
+        "旧的受管变量要被清掉：{env}"
+    );
+    assert!(
+        env.find("FOO=bar") < env.find("BAZ=qux"),
+        "其余行的相对顺序不变：{env}"
+    );
+}
+
+/// 已删除的 Provider不留残渣：provider 条目与凭据变量一起消失。
+#[test]
+fn removes_the_entries_of_providers_that_are_gone() {
+    let home = dsh_home();
+    let mut gateway = openai_provider("https://api.example.com/v1");
+    gateway.api_key = SecretText::Plaintext("sk-new".to_owned());
+    let providers = BTreeMap::from([provider("gateway", gateway)]);
+    project(home.path(), &providers, None).unwrap();
+    assert!(patch_text(home.path()).contains("maestro-gateway:"));
+
+    // 只剩另一个 Provider：gateway 的条目与变量都该消失。
+    let providers = BTreeMap::from([provider(
+        "other",
+        openai_provider("https://other.example.com/v1"),
+    )]);
+    project(home.path(), &providers, None).unwrap();
+
+    let patch = patch_text(home.path());
+    assert!(!patch.contains("maestro-gateway:"), "{patch}");
+    assert!(patch.contains("maestro-other:"), "{patch}");
+    let env = env_text(home.path());
+    assert!(!env.contains("MAESTRO_GATEWAY"), "{env}");
+}
+
+/// 零 Provider：清空受管的键与变量，但保留 `llm-pi-ai` 条目与 `providers` 段。
+#[test]
+fn clears_the_managed_entries_when_there_are_no_providers() {
+    let home = dsh_home();
+    let mut gateway = openai_provider("https://api.example.com/v1");
+    gateway.api_key = SecretText::Plaintext("sk-new".to_owned());
+    let providers = BTreeMap::from([provider("gateway", gateway)]);
+    project(home.path(), &providers, None).unwrap();
+
+    project(home.path(), &BTreeMap::new(), None).unwrap();
+
+    let patch = patch_text(home.path());
+    assert!(patch.contains("id: llm-pi-ai"), "条目保留：{patch}");
+    assert!(patch.contains("providers:"), "providers 段保留：{patch}");
+    assert!(!patch.contains("maestro-gateway:"), "{patch}");
+    let env = env_text(home.path());
+    assert!(!env.contains("MAESTRO_GATEWAY"), "{env}");
+}
+
+/// patch 文件是用户文件：别的 patch 条目、文件注释与 `providers` 之外的
+/// config 键都原样保留。
+#[test]
+fn keeps_the_other_patch_entries_and_the_comments() {
+    let home = dsh_home();
+    fs::write(
+        patch_path(home.path()),
+        "# my patch layer\n- insert:\n    - id: my-tool\n      name: './src/my-tool.ts'\n      config:\n        greeting: 'Hi there'\n\n- id: llm-pi-ai\n  name: '@deepseek-ai/dsh-llm-pi-ai'\n  config:\n    retryPolicy:\n      mode: normal\n    providers:\n      openai:\n        apiKeyEnv: OPENAI_API_KEY\n",
+    )
+    .unwrap();
+    let providers = BTreeMap::from([provider(
+        "gateway",
+        openai_provider("https://api.example.com/v1"),
+    )]);
+
+    project(home.path(), &providers, None).unwrap();
+
+    let patch = patch_text(home.path());
+    assert!(patch.contains("# my patch layer"), "注释保留：{patch}");
+    assert!(patch.contains("id: my-tool"), "别的条目保留：{patch}");
+    assert!(patch.contains("greeting: 'Hi there'"), "{patch}");
+    assert!(
+        patch.contains("retryPolicy:"),
+        "同一条目里别的 config 键保留：{patch}"
+    );
+    assert!(
+        patch.contains("openai:"),
+        "用户自己写的 provider 保留：{patch}"
+    );
+    assert!(patch.contains("maestro-gateway:"), "{patch}");
+}
+
+/// 空的 patch 模板（dsh 新建 profile 时可能是 `[]`）：插入完整条目，
+/// 数组之外的注释原样保留。
+#[test]
+fn inserts_the_entry_into_an_empty_patch_template() {
+    let home = dsh_home();
+    fs::write(patch_path(home.path()), "# my patch layer\n[]\n").unwrap();
+    let providers = BTreeMap::from([provider(
+        "gateway",
+        openai_provider("https://api.example.com/v1"),
+    )]);
+
+    project(home.path(), &providers, None).unwrap();
+
+    let patch = patch_text(home.path());
+    assert!(patch.contains("# my patch layer"), "注释保留：{patch}");
+    assert!(patch.contains("id: llm-pi-ai"), "{patch}");
+    assert!(patch.contains("maestro-gateway:"), "{patch}");
+}
+
+/// `providers` 段只剩本插件的条目时整段重写成块式 YAML：历史遗留的 flow
+/// 写法（空的 `{}`，或被早期版本写成内联 JSON 的段）不该一直沿用。
+#[test]
+fn rewrites_a_managed_only_flow_providers_section_as_block_yaml() {
+    let home = dsh_home();
+    fs::write(
+        patch_path(home.path()),
+        "- id: llm-pi-ai\n  name: '@deepseek-ai/dsh-llm-pi-ai'\n  config:\n    providers: {}\n",
+    )
+    .unwrap();
+    let providers = BTreeMap::from([provider(
+        "gateway",
+        openai_provider("https://api.example.com/v1"),
+    )]);
+    project(home.path(), &providers, None).unwrap();
+
+    let patch = patch_text(home.path());
+    assert!(patch.contains("providers:\n"), "块式写法：{patch}");
+    assert!(!patch.contains("providers: {"), "不再是内联 flow：{patch}");
+    assert!(patch.contains("maestro-gateway:\n"), "{patch}");
+
+    // 旧版本写出的 flow 段（里面只有 maestro- 条目）同样重写，旧条目被清掉。
+    let home = dsh_home();
+    fs::write(
+        patch_path(home.path()),
+        "- id: llm-pi-ai\n  name: '@deepseek-ai/dsh-llm-pi-ai'\n  config:\n    providers: { maestro-old: { displayName: old, api: openai-completions, baseURL: https://old.example.com/v1, models: [{ id: old }] } }\n",
+    )
+    .unwrap();
+    project(home.path(), &providers, None).unwrap();
+
+    let patch = patch_text(home.path());
+    assert!(patch.contains("providers:\n"), "块式写法：{patch}");
+    assert!(!patch.contains("providers: {"), "不再是内联 flow：{patch}");
+    assert!(!patch.contains("maestro-old:"), "旧条目清掉：{patch}");
+    assert!(patch.contains("maestro-gateway:\n"), "{patch}");
+}
+
+/// 只有注释、还没有任何条目的 patch 文件：注释原样保留，条目追加在后面。
+#[test]
+fn appends_the_entry_to_a_comment_only_patch_file() {
+    let home = dsh_home();
+    let original = "# my patch layer\n";
+    fs::write(patch_path(home.path()), original).unwrap();
+    let providers = BTreeMap::from([provider(
+        "gateway",
+        openai_provider("https://api.example.com/v1"),
+    )]);
+
+    project(home.path(), &providers, None).unwrap();
+
+    let patch = patch_text(home.path());
+    assert!(patch.starts_with(original), "注释原样保留：{patch}");
+    assert!(patch.contains("id: llm-pi-ai"), "{patch}");
+    assert!(patch.contains("maestro-gateway:"), "{patch}");
+}
+
+/// 插件表单里的 `profile` 字段决定写哪个 profile（默认 `web`）。
+#[test]
+fn projects_into_the_profile_named_in_the_plugin_form() {
+    let home = dsh_home();
+    fs::create_dir_all(home.path().join(".dsh").join("profiles").join("cli")).unwrap();
+    let providers = BTreeMap::from([provider(
+        "gateway",
+        openai_provider("https://api.example.com/v1"),
+    )]);
+
+    let files = project(home.path(), &providers, Some(r#"{"profile":"cli"}"#)).unwrap();
+
+    assert_eq!(
+        files,
+        vec![
+            "profiles/cli/cordis.patch.yml".to_owned(),
+            ".env".to_owned()
+        ]
+    );
+    assert!(
+        home.path()
+            .join(".dsh")
+            .join("profiles")
+            .join("cli")
+            .join("cordis.patch.yml")
+            .exists(),
+        "写进表单指定的 profile"
+    );
+    assert!(
+        !home
+            .path()
+            .join(".dsh")
+            .join("profiles")
+            .join("web")
+            .join("cordis.patch.yml")
+            .exists(),
+        "默认 profile 不该被写"
+    );
+}
+
+/// profile 名不合法即失败：路径分隔符、`..` 与空白都不接受。
+#[test]
+fn fails_when_the_profile_name_in_the_form_is_invalid() {
+    for name in ["../evil", "a/b", "a b", ".."] {
+        let home = dsh_home();
+        let providers = BTreeMap::from([provider(
+            "gateway",
+            openai_provider("https://api.example.com/v1"),
+        )]);
+
+        let err = project(
+            home.path(),
+            &providers,
+            Some(&format!(r#"{{"profile":"{name}"}}"#)),
+        )
+        .unwrap_err();
+
+        assert!(err.contains("不是合法名字"), "{name}: {err}");
+        assert!(
+            !home.path().join(".dsh").join(".env").exists(),
+            "{name}: 失败时不碰任何文件"
+        );
+    }
+}
+
+/// `llm-pi-ai` 条目的结构不符预期即失败，文件不被覆盖。
+///
+/// `config` 不是映射时，插件不重建它——那会静默改写用户写坏的内容。
+#[test]
+fn fails_without_writing_when_the_entry_shape_is_unexpected() {
+    let home = dsh_home();
+    let broken =
+        "- id: llm-pi-ai\n  name: '@deepseek-ai/dsh-llm-pi-ai'\n  config: 'not a mapping'\n";
+    fs::write(patch_path(home.path()), broken).unwrap();
+    let providers = BTreeMap::from([provider(
+        "gateway",
+        openai_provider("https://api.example.com/v1"),
+    )]);
+
+    let err = project(home.path(), &providers, None).unwrap_err();
+
+    assert!(err.contains("config 不是映射"), "{err}");
+    assert_eq!(patch_text(home.path()), broken, "文件不被覆盖");
+    assert!(
+        !env_path(home.path()).exists(),
+        "失败时不碰任何文件：.env 不该被写出来"
+    );
+}
+
+/// profile 目录不存在即失败：原因点名 profile，并列出实际存在的 profile。
+/// 插件不创建 profile 目录，故不留半成品。
+#[test]
+fn fails_when_the_profile_dir_is_missing() {
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir_all(home.path().join(".dsh").join("profiles").join("other")).unwrap();
+    let providers = BTreeMap::from([provider(
+        "gateway",
+        openai_provider("https://api.example.com/v1"),
+    )]);
+
+    let err = project(home.path(), &providers, None).unwrap_err();
+
+    assert!(err.contains("profile「web」不存在"), "{err}");
+    assert!(err.contains("other"), "原因要列出可用的 profile：{err}");
+    assert!(
+        !home
+            .path()
+            .join(".dsh")
+            .join("profiles")
+            .join("web")
+            .exists(),
+        "插件不创建 profile 目录"
+    );
+    assert!(
+        !home.path().join(".dsh").join(".env").exists(),
+        "失败时不碰任何文件"
+    );
+}
+
+/// patch 文件不是合法 YAML 即失败，文件不被覆盖。
+#[test]
+fn fails_without_writing_when_the_patch_file_is_not_valid_yaml() {
+    let home = dsh_home();
+    let broken = "key: [unclosed\n";
+    fs::write(patch_path(home.path()), broken).unwrap();
+    let providers = BTreeMap::from([provider(
+        "gateway",
+        openai_provider("https://api.example.com/v1"),
+    )]);
+
+    let err = project(home.path(), &providers, None).unwrap_err();
+
+    assert!(err.contains("不是合法 YAML"), "{err}");
+    assert_eq!(patch_text(home.path()), broken, "文件不被覆盖");
+    assert!(
+        !env_path(home.path()).exists(),
+        "失败时不碰任何文件：.env 不该被写出来"
+    );
+}
+
+/// 两条 slug 派生到同一个 route id 即整体失败，并点名两个 slug。
+#[test]
+fn fails_when_two_slugs_derive_the_same_route_id() {
+    let home = dsh_home();
+    let mut hyphen = openai_provider("https://api.example.com/v1");
+    hyphen.api_key = SecretText::Plaintext("sk-a".to_owned());
+    let mut underscore = openai_provider("https://other.example.com/v1");
+    underscore.api_key = SecretText::Plaintext("sk-b".to_owned());
+    let providers = BTreeMap::from([
+        provider("my-gateway", hyphen),
+        provider("my_gateway", underscore),
+    ]);
+
+    let err = project(home.path(), &providers, None).unwrap_err();
+
+    assert!(err.contains("maestro-my-gateway"), "{err}");
+    assert!(err.contains("MAESTRO_MY_GATEWAY"), "{err}");
+    assert!(err.contains("my-gateway"), "{err}");
+    assert!(err.contains("my_gateway"), "{err}");
+    assert!(!env_path(home.path()).exists(), "失败时不碰任何文件");
+}
+
+/// slug 里的 `_` 在 route id 里写作 `-`：dsh 的 route id 只允许
+/// `[a-z][a-z0-9-]*`（ADR 0025），展示名仍是裸 slug。
+#[test]
+fn writes_the_underscore_of_a_slug_as_a_dash_in_the_route_id() {
+    let home = dsh_home();
+    let mut gateway = openai_provider("https://api.example.com/v1");
+    gateway.api_key = SecretText::Plaintext("sk-plain".to_owned());
+    let providers = BTreeMap::from([provider("my_gateway", gateway)]);
+
+    project(home.path(), &providers, None).unwrap();
+
+    let patch = patch_text(home.path());
+    assert!(patch.contains("maestro-my-gateway:"), "{patch}");
+    assert!(!patch.contains("maestro-my_gateway:"), "{patch}");
+    assert!(patch.contains("displayName: my_gateway"), "{patch}");
+    let env = env_text(home.path());
+    assert!(env.contains("MAESTRO_MY_GATEWAY="), "{env}");
+}
+
+/// 凭证的明文只出现在 `.env` 里；引用 URI 与日志都不带它。
+#[test]
+fn never_writes_the_secret_reference_and_never_logs_the_plaintext_key() {
+    let window = crate::logging::capture::capture_window();
+    let home = dsh_home();
+    let canary = "sk-canary-7f3a-do-not-leak";
+    let mut gateway = openai_provider("https://api.example.com/v1");
+    // 记录里是引用、真值在密钥链：插件只该看到明文。
+    gateway.api_key =
+        SecretText::referenced(crate::secret::SecretRef::for_provider("gateway").unwrap());
+    let providers = BTreeMap::from([provider("gateway", gateway)]);
+    let mut secrets = crate::plugin::secrets::ResolvedSecrets::new();
+    secrets.insert("gateway".to_owned(), Some(canary.to_owned()));
+
+    let (plugin, _) = loaded_plugin(
+        home.path(),
+        PLUGIN_ID,
+        CONFIG_DIR,
+        builtin::DEEPSEEK_HARNESS_WASM,
+    );
+    let mut plugin = plugin.instantiate_component(&build_engine(), None).unwrap();
+    plugin.write_provider(&providers, &secrets).unwrap();
+
+    let env = env_text(home.path());
+    assert!(env.contains(canary), "明文写进 .env：{env}");
+    assert!(!env.contains("secret://"), "引用 URI 不得落进产物：{env}");
+    let patch = patch_text(home.path());
+    assert!(!patch.contains(canary), "明文不进 patch：{patch}");
+    assert!(!patch.contains("secret://"), "{patch}");
+    let logs = window.lines();
+    assert!(
+        !logs.iter().any(|line| line.contains(canary)),
+        "明文不进日志：{logs:?}"
+    );
+}

@@ -1269,11 +1269,16 @@ fn builtin_source_dispatches_to_its_own_manifest_and_wasm() {
     let ids: BTreeSet<&str> = plugins.iter().map(|entry| entry.id.as_str()).collect();
     assert_eq!(
         ids,
-        BTreeSet::from(["pi", "claude-code"]),
+        BTreeSet::from(["pi", "claude-code", "deepseek-harness"]),
         "内置插件 id 集合"
     );
     assert_ne!(
         builtin::CLAUDE_CODE_WASM,
+        builtin::PI_WASM,
+        "两个内置产物必须是各自编译的 wasm"
+    );
+    assert_ne!(
+        builtin::DEEPSEEK_HARNESS_WASM,
         builtin::PI_WASM,
         "两个内置产物必须是各自编译的 wasm"
     );
@@ -1433,12 +1438,8 @@ fn projection_path_never_logs_the_api_key() {
         .write_providers(&providers, &BTreeMap::new(), &secrets)
         .unwrap();
 
-    assert_eq!(
-        reports[0].status,
-        ProjectionStatus::Applied,
-        "{:?}",
-        reports[0].reason
-    );
+    let pi = plugin_outcome(&reports, "pi");
+    assert_eq!(pi.status, ProjectionStatus::Applied, "{:?}", pi.reason);
     let logs = window.lines();
     // 先证捕获窗口确实覆盖了这条真实投影路径，canary 断言才有意义。
     assert!(
@@ -1482,12 +1483,8 @@ fn projection_path_never_logs_custom_header_values() {
         .write_providers(&providers, &BTreeMap::new(), &ResolvedSecrets::new())
         .unwrap();
 
-    assert_eq!(
-        reports[0].status,
-        ProjectionStatus::Applied,
-        "{:?}",
-        reports[0].reason
-    );
+    let pi = plugin_outcome(&reports, "pi");
+    assert_eq!(pi.status, ProjectionStatus::Applied, "{:?}", pi.reason);
     let logs = window.lines();
     // 先证捕获窗口确实覆盖了这条真实投影路径，canary 断言才有意义。
     assert!(
@@ -1532,12 +1529,8 @@ fn write_providers_interpolates_placeholders_before_projection() {
         .write_providers(&providers, &variables, &secrets)
         .unwrap();
 
-    assert_eq!(
-        reports[0].status,
-        ProjectionStatus::Applied,
-        "{:?}",
-        reports[0].reason
-    );
+    let pi = plugin_outcome(&reports, "pi");
+    assert_eq!(pi.status, ProjectionStatus::Applied, "{:?}", pi.reason);
     let written: serde_json::Value = serde_json::from_str(
         &fs::read_to_string(home.path().join(".pi").join("agent").join("models.json")).unwrap(),
     )
@@ -1658,8 +1651,9 @@ fn write_providers_fails_the_whole_plugin_and_writes_nothing_on_interpolation_er
         .write_providers(&providers, &BTreeMap::new(), &ResolvedSecrets::new())
         .unwrap();
 
-    assert_eq!(reports[0].status, ProjectionStatus::Failed);
-    let reason = reports[0].reason.as_deref().unwrap();
+    let pi = plugin_outcome(&reports, "pi");
+    assert_eq!(pi.status, ProjectionStatus::Failed);
+    let reason = pi.reason.as_deref().unwrap();
     assert!(reason.contains("gateway"), "{reason}");
     assert!(reason.contains("base_url.openai-completions"), "{reason}");
     assert!(reason.contains("UNDEFINED_VAR"), "{reason}");
@@ -1749,15 +1743,11 @@ fn endpoint_that_interpolates_to_empty_counts_as_unconfigured() {
         .write_providers(&providers, &variables, &ResolvedSecrets::new())
         .unwrap();
 
-    assert_eq!(
-        reports[0].status,
-        ProjectionStatus::Applied,
-        "{:?}",
-        reports[0].reason
-    );
-    assert_eq!(reports[0].skipped.len(), 1);
-    assert_eq!(reports[0].skipped[0].slug, "gateway");
-    assert_eq!(reports[0].skipped[0].reason, "未配置任何协议端点");
+    let pi = plugin_outcome(&reports, "pi");
+    assert_eq!(pi.status, ProjectionStatus::Applied, "{:?}", pi.reason);
+    assert_eq!(pi.skipped.len(), 1);
+    assert_eq!(pi.skipped[0].slug, "gateway");
+    assert_eq!(pi.skipped[0].reason, "未配置任何协议端点");
 }
 
 /// 新装插件开箱即用（ADR 0018）：config.json 不存在视为「无覆盖、无表单」，
@@ -2235,6 +2225,97 @@ fn apply_providers_projects_the_resolved_plaintext_into_the_real_pi_plugin() {
     assert!(
         !window.lines().iter().any(|line| line.contains(canary)),
         "解析凭证的路径不得把明文写入日志"
+    );
+}
+
+/// 内置插件 DeepSeek Harness 的完整链路（#150）：服务层启动时装上内置插件，
+/// 「应用到工具」把 Provider 投影进 dsh 的 profile patch 与 harness home 的
+/// `.env`。这一层同时覆盖内置装载、manifest 解析、插值、凭据取回与投影报告。
+#[test]
+fn apply_providers_projects_the_deepseek_harness_builtin_plugin() {
+    use crate::provider::Protocol;
+
+    let home = temp_home();
+    // 内置插件 DeepSeek Harness 写 ~/.dsh/profiles/<profile>/：插件自己不建
+    // profile 目录（免得留半成品），故这里备好默认 profile。
+    fs::create_dir_all(home.path().join(".dsh").join("profiles").join("web")).unwrap();
+    let service = test_service(home.path());
+    let store = MemoryStore::new().with_providers(BTreeMap::from([(
+        "gateway".to_owned(),
+        Provider {
+            enabled: true,
+            base_url: BTreeMap::from([(
+                Protocol::OpenaiCompletions,
+                "https://api.example.com/v1".to_owned(),
+            )]),
+            api_key: SecretText::referenced(SecretRef::for_provider("gateway").unwrap()),
+            models: vec![crate::provider::ModelEntry {
+                id: "gpt-4o".to_owned(),
+                display_name: Some("GPT-4o".to_owned()),
+                ..crate::provider::ModelEntry::default()
+            }],
+            ..Provider::default()
+        },
+    )]));
+    service.startup(&store).unwrap();
+
+    // 链上有这一条：真值是 canary。
+    let canary = "sk-canary-dsh-3c9e-do-not-leak";
+    let secrets = MemorySecrets::new();
+    secrets
+        .set(&SecretRef::for_provider("gateway").unwrap(), canary)
+        .unwrap();
+
+    let window = crate::logging::capture::capture_window();
+    let reports = service.apply_providers(&store, &secrets).unwrap();
+
+    let dsh = plugin_outcome(&reports, "deepseek-harness");
+    assert_eq!(dsh.status, ProjectionStatus::Applied, "{:?}", dsh.reason);
+    assert_eq!(
+        dsh.files,
+        vec![
+            home.path()
+                .join(".dsh")
+                .join("profiles")
+                .join("web")
+                .join("cordis.patch.yml")
+                .display()
+                .to_string(),
+            home.path().join(".dsh").join(".env").display().to_string(),
+        ],
+        "报告里要看到本次写入的两个文件，patch 在前（界面「打开文件」打开它）"
+    );
+
+    let patch = fs::read_to_string(
+        home.path()
+            .join(".dsh")
+            .join("profiles")
+            .join("web")
+            .join("cordis.patch.yml"),
+    )
+    .unwrap();
+    assert!(patch.contains("id: llm-pi-ai"), "{patch}");
+    assert!(patch.contains("maestro-gateway:"), "{patch}");
+    assert!(patch.contains("api: openai-completions"), "{patch}");
+    assert!(
+        patch.contains("baseURL: https://api.example.com/v1"),
+        "{patch}"
+    );
+    assert!(patch.contains("apiKeyEnv: MAESTRO_GATEWAY"), "{patch}");
+    assert!(patch.contains("- id: gpt-4o"), "{patch}");
+    assert!(
+        !patch.contains("secret://"),
+        "引用 URI 不得进插件产物：{patch}"
+    );
+
+    let env = fs::read_to_string(home.path().join(".dsh").join(".env")).unwrap();
+    assert!(env.contains("MAESTRO_GATEWAY='"), "{env}");
+    assert!(env.contains(canary), "真值写进 .env：{env}");
+    assert!(!env.contains("secret://"), "引用 URI 不得进插件产物：{env}");
+    assert!(
+        !window.lines().iter().any(|line| line.contains(canary)),
+        "明文不进日志：{:?}",
+        window.lines()
     );
 }
 
