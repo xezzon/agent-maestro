@@ -1,0 +1,19 @@
+{
+  "id": "deepseek-harness",
+  "config_dir": "$HOME/.dsh",
+  "entry": "target/wasm32-wasip2/release/maestro_plugin_deepseek_harness.wasm",
+  "settings_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "profile": {
+        "type": "string",
+        "title": "Profile",
+        "default": "web",
+        "description": "写入哪个 dsh profile（默认 web）。对应 ~/.dsh/profiles/<profile>/cordis.patch.yml；`~/.dsh/profiles/` 未初始化时插件会创建该 profile 目录，已初始化但目标目录不存在时本次投影失败。名字只允许字母、数字、`.`、`-`、`_`，不含 `..`，且不能是 `node_modules`。",
+        "pattern": "^(?!node_modules$)(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9._-]*$"
+      }
+    }
+  }
+}
