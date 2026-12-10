@@ -11,6 +11,9 @@ description: 恢复 cargo home 与指定 profile 的 Cargo 构建产物缓存。
 #   共用一个 key 会让先跑的一方把另一方的产物永久挡在缓存之外。
 # - 产物 key 里除 Cargo.lock 哈希还有 rust-toolchain.toml 哈希：只升工具链时换新 key，
 #   避免「恢复旧产物 → 全量重编 → 保存又被跳过」的死循环。
+# - 还带 src-tauri/Cargo.toml 哈希：profile 覆盖（如 Cranelift 的 opt-level，见 ADR 0009）
+#   与 feature 集合只写在清单里、不进 Cargo.lock；不纳入 key 就会精确命中旧产物、
+#   按新配置重编，而保存又因命中被跳过，每次运行都白付一次重编。
 # - restore-keys 收窄到本平台本 profile：Cargo.lock 变化后仍能部分复用旧产物。
 #
 # 这里只恢复、不写入：是否写入由调用方交给 cache-save 的 `write` 开关控制，以免并行的 PR
@@ -63,5 +66,5 @@ runs:
         # 而每个插件的 target 目录在 CI 里也在数百 MiB 量级——撑大缓存条目不划算。
         path: |
           src-tauri/target/
-        key: ${{ runner.os }}-${{ runner.arch }}-${{ inputs.profile }}-${{ hashFiles('**/Cargo.lock') }}-${{ hashFiles('rust-toolchain.toml') }}
+        key: ${{ runner.os }}-${{ runner.arch }}-${{ inputs.profile }}-${{ hashFiles('**/Cargo.lock') }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('src-tauri/Cargo.toml') }}
         restore-keys: ${{ runner.os }}-${{ runner.arch }}-${{ inputs.profile }}-

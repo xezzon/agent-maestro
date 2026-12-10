@@ -328,9 +328,34 @@ pub(crate) struct PluginService {
 
 /// 引擎配置：启用 fuel 计量（配合 `FUEL_BUDGET` 限制插件执行时长）。
 fn build_engine() -> Engine {
+    // 测试构建共享同一个 Engine：组件编译结果按 wasm 字节缓存（见
+    // `execution::compile_component`），只有编译它的 Engine 相同时才能复用，
+    // 而 Test 步的主要耗时正是反复编译同一批内置插件。
+    #[cfg(test)]
+    {
+        test_engine().clone()
+    }
+    #[cfg(not(test))]
+    {
+        configured_engine()
+    }
+}
+
+fn configured_engine() -> Engine {
     let mut config = wasmtime::Config::new();
     config.consume_fuel(true);
     Engine::new(&config).expect("failed to create wasm engine")
+}
+
+/// 测试专用的进程级 Engine：与 [`build_engine`] 的配置一致，但整个测试进程
+/// 只创建一次。wasmtime 的 `Component` 绑定创建它的 Engine，测试共享同一个
+/// Engine 才能让编译结果跨用例复用。
+#[cfg(test)]
+fn test_engine() -> &'static Engine {
+    use std::sync::OnceLock;
+
+    static ENGINE: OnceLock<Engine> = OnceLock::new();
+    ENGINE.get_or_init(configured_engine)
 }
 
 impl PluginService {

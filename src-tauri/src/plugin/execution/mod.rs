@@ -112,6 +112,91 @@ pub(crate) struct InstantiatedPlugin {
     world: bindings::PluginWorld,
 }
 
+/// 把 wasm 字节编译成可实例化的 [`Component`]。
+///
+/// 测试构建下按字节内容缓存编译结果：Test 步里大量用例反复实例化同一批内置
+/// 插件，`Component::new` 是主要耗时（每个约 1~9 秒，取决于 Cranelift 的优化
+/// 级别）。缓存只在测试构建中存在，且测试共享同一个 [`Engine`]（见
+/// `plugin::build_engine`），编译结果才能安全地跨用例复用。生产构建里每个
+/// [`LoadedPlugin`] 只实例化少数几次，不值得持有进程级缓存。
+fn compile_component(engine: &Engine, wasm: &[u8]) -> Result<Component, PluginError> {
+    #[cfg(test)]
+    let compiled = component_cache::compile(engine, wasm);
+    #[cfg(not(test))]
+    let compiled = Component::new(engine, wasm);
+    compiled.map_err(|e| PluginError::InvalidComponent {
+        detail: e.to_string(),
+    })
+}
+
+/// 测试专用的组件编译缓存：键是 wasm 字节本身（不哈希成 `u64`，免得碰撞后
+/// 静默复用一个由不同字节编译出的组件）。生产构建不包含这段代码。
+#[cfg(test)]
+mod component_cache {
+    use std::{
+        collections::HashMap,
+        sync::{Mutex, OnceLock},
+    };
+
+    use wasmtime::{Engine, component::Component};
+
+    struct Cached {
+        /// 编译出该组件的 Engine：`Component` 只能在同一个 Engine 的 Store 上
+        /// 实例化，缓存因此只对共享测试 Engine 有效。
+        engine: Engine,
+        component: Component,
+    }
+
+    static CACHE: OnceLock<Mutex<HashMap<Vec<u8>, Cached>>> = OnceLock::new();
+    /// 每份字节内容被实际编译的次数（缓存命中不增加），供测试断言复用生效。
+    static COMPILES: OnceLock<Mutex<HashMap<Vec<u8>, usize>>> = OnceLock::new();
+
+    fn cache() -> &'static Mutex<HashMap<Vec<u8>, Cached>> {
+        CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn compiles() -> &'static Mutex<HashMap<Vec<u8>, usize>> {
+        COMPILES.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(super) fn compile(engine: &Engine, wasm: &[u8]) -> Result<Component, wasmtime::Error> {
+        // 持锁编译：同一份组件即使被并发用例同时请求，也只编译一次。
+        let mut cache = cache().lock().expect("组件编译缓存锁不应中毒");
+        if let Some(cached) = cache.get(wasm)
+            && Engine::same(&cached.engine, engine)
+        {
+            return Ok(cached.component.clone());
+        }
+        // 换了 Engine 就不复用：不同 Engine 的组件不能混用，重新编译并替换缓存。
+        let component = Component::new(engine, wasm)?;
+        cache.insert(
+            wasm.to_vec(),
+            Cached {
+                engine: engine.clone(),
+                component: component.clone(),
+            },
+        );
+        drop(cache);
+
+        *compiles()
+            .lock()
+            .expect("组件编译计数锁不应中毒")
+            .entry(wasm.to_vec())
+            .or_insert(0) += 1;
+        Ok(component)
+    }
+
+    /// 该字节内容被实际编译的次数：0 表示未编译，命中缓存后保持不变。
+    pub(super) fn compiles_for(wasm: &[u8]) -> usize {
+        compiles()
+            .lock()
+            .expect("组件编译计数锁不应中毒")
+            .get(wasm)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
 impl LoadedPlugin {
     /// 完整实例化：用于实投影（write_providers）。会预开放真实配置目录、
     /// 注册资源限制（防止恶意 memory.grow / table.grow 风暴，CWE-770）。
@@ -120,10 +205,7 @@ impl LoadedPlugin {
         engine: &Engine,
         form: Option<String>,
     ) -> Result<InstantiatedPlugin, PluginError> {
-        let component =
-            Component::new(engine, &self.wasm).map_err(|e| PluginError::InvalidComponent {
-                detail: e.to_string(),
-            })?;
+        let component = compile_component(engine, &self.wasm)?;
         // 预开放的写入面是装载时解析出的宿主绝对路径（见 `DeclaredConfigDir::resolve`）。
         let mut store = wasmtime::Store::new(
             engine,
@@ -157,9 +239,7 @@ pub(super) fn validate_component(
     wasm: &[u8],
     id: &str,
 ) -> Result<(), PluginError> {
-    let component = Component::new(engine, wasm).map_err(|e| PluginError::InvalidComponent {
-        detail: e.to_string(),
-    })?;
+    let component = compile_component(engine, wasm)?;
     let linker = build_linker(engine)?;
     // 组件模型的 instantiate_pre 不接收 Store：返回 Pre<()> 表示类型检查通过，
     // 不触发组件 init、不调用 host 函数。这正是安装期校验所需的最小集合。
@@ -212,8 +292,20 @@ mod testutil {
 mod tests {
     use std::fs;
 
-    use super::{testutil::loaded_pi_plugin, validate_component};
+    use super::{compile_component, testutil::loaded_pi_plugin, validate_component};
     use crate::plugin::{build_engine, builtin};
+
+    /// 测试构建的编译缓存按 wasm 字节复用：同一份组件只编译一次。
+    /// 用一段唯一的空组件 WAT 文本，避免与其它用例共享缓存键。
+    #[test]
+    fn compile_component_reuses_the_cached_component_for_the_same_bytes() {
+        let wasm = b"(component (core module))";
+
+        compile_component(&build_engine(), wasm).unwrap();
+        compile_component(&build_engine(), wasm).unwrap();
+
+        assert_eq!(super::component_cache::compiles_for(wasm), 1);
+    }
 
     #[test]
     fn instantiate_rejects_bytes_that_are_not_a_component() {

@@ -59,3 +59,13 @@ keyring = { version = "3", features = ["windows-native"] }
 # crypto-rust：Secret Service 的加解密走纯 Rust 实现，不拖 OpenSSL 系统库。
 # vendored：D-Bus 客户端库（libdbus）就地编译，Linux CI 不必预装 libdbus 开发包。
 keyring = { version = "3", features = ["sync-secret-service", "crypto-rust", "vendored"] }
+
+# dev/test 下依赖默认 opt-level=0，Cranelift 自身以未优化代码运行，把一份约 1 MB
+# 的内置插件组件编译成机器码要 9 秒；优化后约 1.5 秒。test profile 继承 dev，
+# 这条覆盖同时作用于本地测试与 CI 的 Test 步（ADR 0009）。release 本来就是
+# opt-level=3，产物与行为不受影响。
+[profile.dev.package.cranelift-codegen]
+opt-level = 3
+
+[profile.dev.package.wasmtime-internal-cranelift]
+opt-level = 3
