@@ -11,7 +11,7 @@ run-name: Release v${{ inputs.version }}
 # 现在 bump 只改 tauri.conf.json，lock 不动，主键才真的跨发布稳定。
 # 发布流程：在 main 上手动运行本工作流（填入版本号）→ bump job 把该版本号写进
 # src-tauri/tauri.conf.json（版本号的唯一来源）并推送到 main → release job 在该提交上构建，
-# tauri-action 以它为落点建 tag `v__VERSION__` 并挂 draft release → 人工校验产物后 publish。
+# tauri-action 以它为落点建 tag `v__VERSION__` 并发布 Release。
 on:
   workflow_dispatch:
     inputs:
@@ -184,8 +184,7 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      # 版本号取自 tauri.conf.json 里 bump job 刚写入的那个值，产物附加到同名的 Draft Release，
-      # 人工确认后发布。
+      # 版本号取自 tauri.conf.json 里 bump job 刚写入的那个值，产物挂到同名的 Release 上。
       # static json（latest.json，updater 的静态端点）由此 step 生成：自动合并
       # matrix 各平台条目后上传到 Release。
       # tauri.conf.json 已启用 createUpdaterArtifacts：构建时用 TAURI_SIGNING_PRIVATE_KEY
@@ -203,7 +202,7 @@ jobs:
           # tag 的落点：bump job 推上去的那个提交。默认是 dispatch 时的提交，那里面还是旧版本号。
           # （tag 已存在时该输入被忽略，即「重跑同一版本」的情形。）
           releaseCommitish: ${{ needs.bump.outputs.sha }}
-          releaseDraft: true
+          releaseDraft: false
           prerelease: false
           # 生成 latest.json（默认已开，显式声明以示用途）。
           uploadUpdaterJson: true
